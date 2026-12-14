@@ -197,7 +197,10 @@ jobs:
 
           VERSION="${{ needs.build.outputs.version }}"
 
-          if [[ "$STATUS" == "OK" || "$STATUS" == "PUBLISHED_WITH_FRICTION_WARNING" || "$STATUS" == "PENDING_REVIEW" ]]; then
+          # ITEM_PENDING_REVIEW is what the publish API returns when the upload was
+          # accepted and queued for (often in-depth) review, e.g. after a manifest
+          # gains broad host permissions. That is a successful submission.
+          if [[ "$STATUS" == "OK" || "$STATUS" == "PUBLISHED_WITH_FRICTION_WARNING" || "$STATUS" == "PENDING_REVIEW" || "$STATUS" == "ITEM_PENDING_REVIEW" ]]; then
             echo "Chrome extension v$VERSION submitted (status: $STATUS)"
             echo "- **Chrome**: v$VERSION submitted for review (\`$STATUS\`)" >> "$GITHUB_STEP_SUMMARY"
             exit 0
