@@ -76,6 +76,25 @@ function buildVite() {
 }
 
 /**
+ * Content scripts are classic scripts: an `import` in the bundle makes the
+ * script throw on every page and autofill silently stops working. Rollup only
+ * emits one when a module is shared with another entry, so fail loudly if that
+ * ever happens instead of shipping it.
+ */
+function assertContentScriptStandalone() {
+  const file = join(CHROME_DIR, 'autofill/index.js');
+  if (!existsSync(file)) {
+    throw new Error('autofill/index.js missing from the build');
+  }
+  const code = readFileSync(file, 'utf-8');
+  if (/^\s*(import\s|export\s)/m.test(code) || /\bimport\(/.test(code)) {
+    throw new Error(
+      'autofill/index.js contains import/export: the content script shares a module with another entry'
+    );
+  }
+}
+
+/**
  * Copy adblock rulesets and their label index (public/rules/*) into a target
  * build dir. The whole directory is copied, so the generated *.labels.txt and
  * index.json the popup uses to name blocked domains travel with the rules.
@@ -331,6 +350,7 @@ async function main() {
     clean();
     buildFilters();
     buildVite();
+    assertContentScriptStandalone();
 
     const targets = [];
 

@@ -122,6 +122,7 @@ export function isVaultLockAlarm(alarmName) {
 
 /** Forget the key. Called by the alarm, by sign-out, and by the Lock button. */
 export async function lockVault() {
+  invalidateItemCache();
   try {
     await browser.storage.session?.remove(SESSION_KEY);
   } catch {
@@ -261,6 +262,41 @@ async function requireKey() {
   return key;
 }
 
+
+/* ---------- decrypted item cache, for autofill ----------
+   Autofill asks for matches every time a login or payment field is focused,
+   and listing means fetching and decrypting the whole vault. The decrypted
+   items are kept in service-worker memory for a short while instead. That is
+   the same trust boundary as the key itself (which sits in session storage
+   for the whole unlock), it dies with the worker, and it is dropped on lock
+   and on every write so a fill never uses a stale or deleted item. */
+
+const ITEM_CACHE_MS = 2 * 60 * 1000;
+/** @type {{ at: number, items: Object[] }|null} */
+let itemCache = null;
+
+/** Forget the cached items. Called on lock and after every vault write. */
+export function invalidateItemCache() {
+  itemCache = null;
+}
+
+/**
+ * The decrypted, non-trashed items, from cache when fresh.
+ * @returns {Promise<{ success: boolean, items?: Object[], locked?: boolean, error?: string }>}
+ */
+export async function getUnlockedItems() {
+  const key = await getSessionKey();
+  if (!key) {
+    invalidateItemCache();
+    return { success: false, locked: true, error: 'Vault is locked' };
+  }
+  if (itemCache && Date.now() - itemCache.at < ITEM_CACHE_MS) {
+    return { success: true, items: itemCache.items };
+  }
+  const res = await listItems({ trash: false });
+  return res.success ? { success: true, items: res.items } : res;
+}
+
 /**
  * List decrypted items.
  * @param {{ trash?: boolean }} [options]
@@ -284,6 +320,7 @@ export async function listItems({ trash = false } = {}) {
       deletedAt: byId.get(item.id)?.deleted_at ?? null,
     }));
 
+    if (!trash) itemCache = { at: Date.now(), items: withMeta };
     return { success: true, items: withMeta, failed, unlocked: true };
   } catch (err) {
     if (err.message === 'LOCKED') return { success: false, locked: true, error: 'Vault is locked' };
@@ -299,6 +336,7 @@ export async function listItems({ trash = false } = {}) {
  * @param {Object} item a plaintext item
  */
 export async function saveItem(item) {
+  invalidateItemCache();
   try {
     const userKey = await requireKey();
     const row = await encryptItem(userKey, item);
@@ -352,6 +390,7 @@ export function buildItem(type, fields, existing) {
 
 /** Move an item to the trash. */
 export async function trashItem(id) {
+  invalidateItemCache();
   try {
     await requireKey();
     const ok = await patchVaultItem(id, 'trash');
@@ -364,6 +403,7 @@ export async function trashItem(id) {
 
 /** Restore an item from the trash. */
 export async function restoreItem(id) {
+  invalidateItemCache();
   try {
     await requireKey();
     const ok = await patchVaultItem(id, 'restore');
@@ -376,6 +416,7 @@ export async function restoreItem(id) {
 
 /** Delete an item permanently. */
 export async function destroyItem(id) {
+  invalidateItemCache();
   try {
     await requireKey();
     const ok = await deleteVaultItem(id);
@@ -453,6 +494,7 @@ export async function importItems(items) {
     return { success: false, error: err.message };
   }
 
+  invalidateItemCache();
   const queue = Array.isArray(items) ? items.slice() : [];
   importJob = {
     total: queue.length,
@@ -534,6 +576,7 @@ export async function importItems(items) {
     })
     .finally(() => {
       job.running = false;
+      invalidateItemCache();
     });
 
   // Awaited only so a caller that wants the old blocking behaviour -- the tests,
