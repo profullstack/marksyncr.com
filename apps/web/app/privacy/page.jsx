@@ -43,7 +43,19 @@ export default function PrivacyPage() {
               bookmarks are stored in your own accounts and we do not have access to them.
             </p>
 
-            <h3 className="mb-2 text-xl font-medium text-slate-800">2.3 Usage Data</h3>
+            <h3 className="mb-2 text-xl font-medium text-slate-800">2.3 Vault and Autofill</h3>
+            <p className="mb-4 text-slate-600">
+              Passwords, cards and other vault items are encrypted in your browser with a key
+              derived from your vault password before they are sent to us, so we store only
+              ciphertext and cannot read them. To fill login and payment forms, the extension
+              runs a small script on the pages you visit. It looks only at form fields when you
+              focus one, never reads page content, and sends nothing about the page to our servers.
+              A saved login is filled only on the website it was saved for, a card only on secure
+              (https) pages, and only when you choose an item. You can turn the in-field button
+              off in the extension&apos;s Vault tab.
+            </p>
+
+            <h3 className="mb-2 text-xl font-medium text-slate-800">2.4 Usage Data</h3>
             <p className="mb-4 text-slate-600">
               We collect anonymous usage statistics to improve our service, including sync
               frequency, error rates, and feature usage. This data cannot be used to identify you.
