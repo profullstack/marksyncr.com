@@ -39,6 +39,7 @@ import {
   removeAllowlistDomain,
   syncAdblockFromCloud,
 } from './adblock.js';
+import { handleAutofillMessage, initAutofill } from './autofill.js';
 import { initBlockedLog, getBlockedRequests, clearBlockedRequests } from './blocked-log.js';
 import {
   initSecurityShield,
@@ -3591,6 +3592,10 @@ async function disconnectSource(sourceId) {
 browser.runtime.onMessage.addListener((message, sender) => {
   console.log('[MarkSyncr] Received message:', message.type);
 
+  // Autofill messages carry their own sender checks (see ./autofill.js).
+  const autofill = handleAutofillMessage(message, sender);
+  if (autofill) return autofill;
+
   switch (message.type) {
     case 'SYNC_BOOKMARKS':
       return performSync(message.payload?.sourceId);
@@ -3763,6 +3768,7 @@ initBlockedLog();
 
 // Vault session — hardens session storage so no content script can read the key.
 initVaultSession();
+initAutofill();
 
 // Alarm handler - registered synchronously for Firefox MV3 compatibility
 browser.alarms.onAlarm.addListener(async (alarm) => {

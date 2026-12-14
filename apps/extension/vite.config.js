@@ -80,6 +80,9 @@ export default defineConfig(({ mode }) => {
           background: resolve(__dirname, 'src/background/index.js'),
           options: resolve(__dirname, 'src/options/index.html'),
           blocked: resolve(__dirname, 'src/blocked/index.html'),
+          // Content script: must come out as one classic script with no
+          // imports (scripts/build.js fails the build otherwise).
+          autofill: resolve(__dirname, 'src/autofill/content.js'),
         },
         output: {
           entryFileNames: '[name]/index.js',

@@ -61,6 +61,13 @@ export function filterItems(items, query) {
   });
 }
 
+/** Logins and cards can be filled into the page; other types cannot. */
+export function isFillable(item) {
+  if (item?.type === 'login') return Boolean(item.login?.password || item.login?.username);
+  if (item?.type === 'card') return Boolean(item.card?.number);
+  return false;
+}
+
 /** Copy a secret, then clear it from the clipboard after a delay. */
 async function copySecret(value, onCopied) {
   try {
@@ -83,7 +90,7 @@ async function copySecret(value, onCopied) {
   }
 }
 
-function ItemRow({ item, trash, onOpen, onCopy, onTrash, onRestore, onDelete }) {
+function ItemRow({ item, trash, onOpen, onCopy, onFill, onTrash, onRestore, onDelete }) {
   const meta = TYPE_META[item.type] || TYPE_META.note;
   const subtitle =
     item.login?.username ||
@@ -109,6 +116,18 @@ function ItemRow({ item, trash, onOpen, onCopy, onTrash, onRestore, onDelete }) 
         </div>
         {subtitle && <p className="truncate text-xs text-slate-500">{subtitle}</p>}
       </button>
+
+      {!trash && isFillable(item) && (
+        <button
+          type="button"
+          onClick={() => onFill(item)}
+          className="shrink-0 rounded px-2 py-1 text-[11px] font-medium text-primary-600 hover:bg-primary-50"
+          aria-label={`Fill ${item.name || 'item'} into this page`}
+          title="Fill into this page"
+        >
+          Fill
+        </button>
+      )}
 
       {!trash && item.type === 'login' && item.login?.password && (
         <button
@@ -177,6 +196,7 @@ export function VaultPanel() {
   const [editing, setEditing] = useState(null); // { item } | { type }
   const [toast, setToast] = useState('');
   const [loading, setLoading] = useState(true);
+  const [inlineMenu, setInlineMenu] = useState(true);
 
   const refreshStatus = useCallback(async () => {
     const res = await sendMessage({ type: 'VAULT_STATUS' });
@@ -198,6 +218,8 @@ export function VaultPanel() {
     (async () => {
       const res = await refreshStatus();
       if (res?.unlocked) await loadItems(false);
+      const prefs = await sendMessage({ type: 'AUTOFILL_GET_PREFS' });
+      if (prefs?.success) setInlineMenu(prefs.inlineMenu !== false);
       setLoading(false);
     })();
   }, [refreshStatus, loadItems]);
@@ -247,6 +269,25 @@ export function VaultPanel() {
       await loadItems(showTrash);
       notify('Deleted permanently');
     } else notify(res?.error || 'Could not delete');
+  };
+
+  /**
+   * Fill into the active tab. The background re-checks a login against the
+   * page's own URL, so a login saved for another site is refused here rather
+   * than typed into the wrong form.
+   */
+  const onFill = async (item) => {
+    const res = await sendMessage({
+      type: 'AUTOFILL_ACTIVE_TAB',
+      payload: { itemId: item.id, kind: item.type },
+    });
+    if (res?.success) window.close();
+    else notify(res?.error || 'Could not fill this page');
+  };
+
+  const onToggleInlineMenu = async (next) => {
+    setInlineMenu(next);
+    await sendMessage({ type: 'AUTOFILL_SET_PREFS', payload: { inlineMenu: next } });
   };
 
   const onLock = async () => {
@@ -382,6 +423,7 @@ export function VaultPanel() {
               trash={showTrash}
               onOpen={(it) => setEditing({ item: it })}
               onCopy={(value) => copySecret(value, (err) => notify(err || 'Password copied'))}
+              onFill={onFill}
               onTrash={onTrash}
               onRestore={onRestore}
               onDelete={onDelete}
@@ -419,6 +461,21 @@ export function VaultPanel() {
         <p className="rounded-lg bg-slate-800 px-3 py-2 text-center text-xs text-white" role="status">
           {toast}
         </p>
+      )}
+
+      {!showTrash && (
+        <label className="flex items-start gap-2 px-1 text-xs text-slate-600">
+          <input
+            type="checkbox"
+            checked={inlineMenu}
+            onChange={(e) => onToggleInlineMenu(e.target.checked)}
+            className="mt-0.5"
+          />
+          <span>
+            Offer to fill logins and cards in page fields. Shortcut: Ctrl+Shift+L (⌘+Shift+L on
+            Mac) fills the login for the current site.
+          </span>
+        </label>
       )}
 
       <p className="px-1 text-[11px] leading-relaxed text-slate-400">
