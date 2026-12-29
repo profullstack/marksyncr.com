@@ -174,3 +174,137 @@ describe('reading a Bitwarden JSON export', () => {
     expect(parsed.skipped[0].reason).toBe('Not valid JSON');
   });
 });
+
+describe('what a Bitwarden export holds beyond the basics', () => {
+  it('keeps custom fields, including which ones are hidden', () => {
+    const parsed = parseBitwardenJson(
+      exportOf([
+        {
+          type: 1,
+          name: 'Bank',
+          login: { username: 'ann', password: 'pw' },
+          fields: [
+            { name: 'Security answer', value: 'Rex', type: 1 },
+            { name: 'Member no', value: 'A-4417', type: 0 },
+            { name: 'Paperless', value: 'true', type: 2 },
+            { name: 'Linked', value: null, type: 3, linkedId: 100 },
+            { name: '', value: '', type: 0 },
+            null,
+          ],
+        },
+      ])
+    );
+    expect(parsed.items[0].fields).toEqual([
+      { name: 'Security answer', value: 'Rex', type: 'hidden', hidden: true },
+      { name: 'Member no', value: 'A-4417', type: 'text' },
+      { name: 'Paperless', value: 'true', type: 'boolean' },
+      { name: 'Linked', value: '', type: 'linked' },
+    ]);
+    expect(parsed.summary.customFields).toBe(4);
+  });
+
+  it('adds no fields array to an item that had none', () => {
+    const parsed = parseBitwardenJson(
+      exportOf([{ type: 2, name: 'Note', notes: 'x', fields: [] }])
+    );
+    expect('fields' in parsed.items[0]).toBe(false);
+  });
+
+  it('reads an SSH key item as a key', () => {
+    const parsed = parseBitwardenJson(
+      exportOf([
+        {
+          type: 5,
+          name: 'deploy',
+          sshKey: {
+            privateKey:
+              '-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----',
+            publicKey: 'ssh-ed25519 AAAA deploy',
+            keyFingerprint: 'SHA256:abc',
+          },
+        },
+        { type: 5, name: 'empty', sshKey: { privateKey: '  ' } },
+      ])
+    );
+    expect(parsed.items).toHaveLength(1);
+    expect(parsed.items[0].type).toBe('key');
+    expect(parsed.items[0].key).toMatchObject({
+      keyType: 'ssh',
+      publicKey: 'ssh-ed25519 AAAA deploy',
+      fingerprint: 'SHA256:abc',
+    });
+    expect(parsed.items[0].key.privateKey).toContain('BEGIN OPENSSH PRIVATE KEY');
+    expect(parsed.skipped).toEqual([{ row: 2, reason: 'SSH key item with no private key' }]);
+    expect(parsed.summary.byType.key).toBe(1);
+  });
+
+  it('counts what cannot come across, so the page can say so', () => {
+    const parsed = parseBitwardenJson(
+      exportOf(
+        [
+          {
+            type: 1,
+            name: 'Passkey site',
+            folderId: 'f1',
+            login: {
+              username: 'a',
+              password: 'b',
+              totp: 'JBSWY3DPEHPK3PXP',
+              fido2Credentials: [{ credentialId: 'x' }],
+            },
+          },
+          {
+            type: 1,
+            name: 'Plain',
+            folderId: 'f1',
+            login: { username: 'a', password: 'b', fido2Credentials: [] },
+          },
+          { type: 2, name: 'Loose note', notes: 'n', attachments: [{ fileName: 'scan.pdf' }] },
+          { type: 9, name: 'From the future' },
+        ],
+        [
+          { id: 'f1', name: 'Work' },
+          { id: 'f2', name: 'Unused' },
+        ]
+      )
+    );
+    expect(parsed.summary).toMatchObject({
+      total: 3,
+      byType: { login: 2, note: 1, card: 0, identity: 0, key: 0 },
+      inFolders: 2,
+      folderCount: 1,
+      passkeys: 1,
+      attachments: 1,
+      totp: 1,
+    });
+    expect(parsed.skipped).toEqual([{ row: 4, reason: 'Unknown Bitwarden item type 9' }]);
+    // Folders are not carried; nothing points at one.
+    expect(parsed.items.every((item) => item.folderId === null)).toBe(true);
+    expect(parsed.folders).toEqual([]);
+  });
+
+  it('reads an organisation export, which has collections instead of folders', () => {
+    const text = JSON.stringify({
+      encrypted: false,
+      collections: [{ id: 'c1', organizationId: 'o1', name: 'Shared' }],
+      items: [
+        {
+          type: 1,
+          name: 'Shared login',
+          collectionIds: ['c1'],
+          login: { username: 'team', password: 'pw' },
+        },
+      ],
+    });
+    expect(isBitwardenExport(JSON.parse(text))).toBe(true);
+    expect(detectImportKind(text)).toBe('bitwarden-json');
+    const parsed = parseBitwardenJson(text);
+    expect(parsed.items).toHaveLength(1);
+    expect(parsed.summary).toMatchObject({ inFolders: 1, folderCount: 1 });
+  });
+
+  it('reports an empty summary for a file it cannot read', () => {
+    expect(parseBitwardenJson('not json').summary.total).toBe(0);
+    expect(parseBitwardenJson('{"a":1}').summary.total).toBe(0);
+  });
+});

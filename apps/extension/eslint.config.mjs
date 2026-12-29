@@ -29,6 +29,16 @@ export default [
     },
   },
   {
+    // The browser test harness runs under Node, not in the extension.
+    files: ["e2e/**/*.mjs"],
+    languageOptions: {
+      ecmaVersion: 2024,
+      sourceType: "module",
+      globals: { ...globals.node, WebSocket: "readonly" },
+    },
+    rules: { "no-unused-vars": "off", "no-console": "off" },
+  },
+  {
     ignores: ["**/node_modules/**", "**/dist/**", "**/build/**", "**/coverage/**"],
   },
 ];

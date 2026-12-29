@@ -8,6 +8,7 @@ import {
 } from '@marksyncr/core';
 import { deleteCloudData } from '../lib/api.js';
 import { VaultImport } from './VaultImport.jsx';
+import { AutofillSettings } from './AutofillSettings.jsx';
 
 // Service icons
 const GitHubIcon = ({ className = '' }) => (
@@ -62,9 +63,9 @@ const ExternalLinkIcon = ({ className = '' }) => (
 );
 
 // Section component
-function Section({ title, description, children }) {
+function Section({ id, title, description, children }) {
   return (
-    <div className="rounded-lg border border-slate-200 bg-white p-6">
+    <div id={id} className="scroll-mt-6 rounded-lg border border-slate-200 bg-white p-6">
       <h2 className="text-lg font-semibold text-slate-900">{title}</h2>
       {description && <p className="mt-1 text-sm text-slate-500">{description}</p>}
       <div className="mt-4">{children}</div>
@@ -265,6 +266,15 @@ export function Options() {
     };
     init();
   }, [initialize]);
+
+  // The popup links straight to a section: #autofill, #import, or
+  // #import-bitwarden (the import, with its source already chosen).
+  useEffect(() => {
+    if (!isInitialized) return;
+    const hash = window.location.hash.replace(/^#/, '');
+    const target = hash.startsWith('import') ? 'import' : hash;
+    if (target) document.getElementById(target)?.scrollIntoView({ block: 'start' });
+  }, [isInitialized]);
 
   const handleSettingChange = async (key, value) => {
     updateSettings({ [key]: value });
@@ -728,8 +738,17 @@ export function Options() {
           </Section>
 
           <Section
-            title="Password vault"
-            description="Import an OpenCreds database or a CSV export from another password manager. This lives here rather than in the toolbar popup: a popup closes as soon as a file chooser or a passphrase prompt takes focus, which is why an import started there never wrote anything."
+            id="autofill"
+            title="Autofill and saving"
+            description="How the vault offers to fill sign-in and payment forms, and when it asks to save what you type."
+          >
+            <AutofillSettings />
+          </Section>
+
+          <Section
+            id="import"
+            title="Import into the vault"
+            description="Bring your passwords over from Bitwarden, 1Password, Chrome or an OpenCreds database. The file is read in this page and encrypted before anything is stored; MarkSyncr never sees its contents."
           >
             <VaultImport />
           </Section>

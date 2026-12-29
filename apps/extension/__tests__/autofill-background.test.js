@@ -8,7 +8,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 const { mockBrowser, state } = vi.hoisted(() => {
   const state = { items: [], locked: false, topUrl: 'https://shop.example.com/checkout', sent: [] };
   const mockBrowser = {
-    runtime: { id: 'ext-id' },
+    runtime: { id: 'ext-id', getURL: (path = '') => `chrome-extension://ext-id/${path}` },
     storage: { local: { get: vi.fn(async () => ({})), set: vi.fn(async () => {}) } },
     tabs: {
       query: vi.fn(async () => [{ id: 7 }]),

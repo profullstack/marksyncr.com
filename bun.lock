@@ -19,7 +19,7 @@
     },
     "apps/extension": {
       "name": "@marksyncr/extension",
-      "version": "0.8.46",
+      "version": "0.9.0",
       "dependencies": {
         "@marksyncr/core": "workspace:*",
         "@marksyncr/sources": "workspace:*",
@@ -53,7 +53,7 @@
     },
     "apps/web": {
       "name": "@marksyncr/web",
-      "version": "0.8.46",
+      "version": "0.9.0",
       "dependencies": {
         "@marksyncr/core": "workspace:*",
         "@marksyncr/sources": "workspace:*",
@@ -97,7 +97,7 @@
     },
     "packages/core": {
       "name": "@marksyncr/core",
-      "version": "0.8.46",
+      "version": "0.9.0",
       "dependencies": {
         "@marksyncr/types": "workspace:*",
         "fuse.js": "^7.5.0",
@@ -108,7 +108,7 @@
     },
     "packages/sources": {
       "name": "@marksyncr/sources",
-      "version": "0.8.46",
+      "version": "0.9.0",
       "dependencies": {
         "@marksyncr/core": "workspace:*",
         "@marksyncr/types": "workspace:*",
@@ -120,14 +120,17 @@
     },
     "packages/types": {
       "name": "@marksyncr/types",
-      "version": "0.8.46",
+      "version": "0.9.0",
       "devDependencies": {
         "vitest": "^4.1.11",
       },
     },
     "packages/vault": {
       "name": "@marksyncr/vault",
-      "version": "0.8.46",
+      "version": "0.9.0",
+      "dependencies": {
+        "@noble/hashes": "^2.5.1",
+      },
       "devDependencies": {
         "vitest": "^4.1.11",
       },
@@ -403,6 +406,8 @@
     "@next/swc-win32-arm64-msvc": ["@next/swc-win32-arm64-msvc@16.4.3", "", { "os": "win32", "cpu": "arm64" }, "sha512-lG1pPdPLk7gTyGb00n5JIMLdBJgjb+UEhSdZvFbhUMg0DyC6z4B7RnpSKF9VCd4imkLObVbXOFA0kFCpw7yFow=="],
 
     "@next/swc-win32-x64-msvc": ["@next/swc-win32-x64-msvc@16.4.3", "", { "os": "win32", "cpu": "x64" }, "sha512-NmQC9RkJdnPXRaMxtkCzobB3teVjqF33oSOnwDfi+XYGWWYpt+xlGK3mtktSKLbdjwaWbJu2OkkMiRFGUUncKg=="],
+
+    "@noble/hashes": ["@noble/hashes@2.5.1", "", {}, "sha512-mhnBGOEFngMqupzVZ3fN0kiDrb5SMM9mXnG3FE4FlUSR+wRlaUr1P5GGvTc7aaiZfW5ZtDwPMILuy7IyNpIE4g=="],
 
     "@nodelib/fs.scandir": ["@nodelib/fs.scandir@2.1.5", "", { "dependencies": { "@nodelib/fs.stat": "2.0.5", "run-parallel": "1.2.0" } }, "sha512-vq24Bq3ym5HEQm2NKCr3yXDwjc7vTsEThRDnkp2DK9p1uqLR+DHurm/NOTo0KG7HYHU7eppKZj3MyqYuMBf62g=="],
 

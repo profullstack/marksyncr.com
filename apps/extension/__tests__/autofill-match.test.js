@@ -96,3 +96,84 @@ describe('registrable domains', async () => {
     expect(registrableDomain('www.sklep.com.pl')).toBe('sklep.com.pl');
   });
 });
+
+describe('URI match rules, as an import from Bitwarden carries them', () => {
+  const rule = (uri, match) => ({ type: 'login', login: { uris: [{ uri, match }] } });
+
+  it('exact fills on that one URL only', () => {
+    const item = rule('https://example.com/login', 'exact');
+    expect(loginMatchScore(item, 'https://example.com/login')).toBe(2);
+    expect(loginMatchScore(item, 'https://example.com/login#top')).toBe(2);
+    expect(loginMatchScore(item, 'https://example.com/login?next=/')).toBe(0);
+    expect(loginMatchScore(item, 'https://example.com/')).toBe(0);
+    expect(loginMatchScore(item, 'https://sub.example.com/login')).toBe(0);
+    // A bare origin and the same origin with its slash are the same URL.
+    expect(uriMatchScore('https://example.com', 'https://example.com/', 'exact')).toBe(2);
+  });
+
+  it('startsWith fills under the prefix, and a bare origin is not a string prefix', () => {
+    const item = rule('https://example.com/app', 'startsWith');
+    expect(loginMatchScore(item, 'https://example.com/app/login')).toBe(2);
+    expect(loginMatchScore(item, 'https://example.com/other')).toBe(0);
+    expect(uriMatchScore('https://example.com', 'https://example.com/a/b', 'startsWith')).toBe(2);
+    expect(
+      uriMatchScore('https://example.com', 'https://example.com.evil.test/', 'startsWith')
+    ).toBe(0);
+  });
+
+  it('host fills on that host and port only', () => {
+    const item = rule('https://app.example.com:8443/x', 'host');
+    expect(loginMatchScore(item, 'https://app.example.com:8443/login')).toBe(2);
+    expect(loginMatchScore(item, 'https://app.example.com/login')).toBe(0);
+    expect(loginMatchScore(item, 'https://example.com:8443/')).toBe(0);
+    expect(loginMatchScore(item, 'https://x.app.example.com:8443/')).toBe(0);
+    // "www." is a different host under this rule, unlike the default.
+    expect(uriMatchScore('https://example.com', 'https://www.example.com/', 'host')).toBe(0);
+    expect(uriMatchScore('https://example.com', 'https://www.example.com/')).toBe(2);
+  });
+
+  it('regex fills where the pattern matches, case-insensitively', () => {
+    const item = rule('^https://[a-z]+\\.example\\.com/sso', 'regex');
+    expect(loginMatchScore(item, 'https://eu.example.com/sso/start')).toBe(2);
+    expect(loginMatchScore(item, 'https://EU.example.com/SSO')).toBe(2);
+    expect(loginMatchScore(item, 'https://example.org/sso')).toBe(0);
+  });
+
+  it('regex never fills a plain-http page, and a broken or huge pattern matches nothing', () => {
+    expect(uriMatchScore('example', 'http://example.com/', 'regex')).toBe(0);
+    expect(uriMatchScore('example', 'http://localhost:3000/example', 'regex')).toBe(2);
+    expect(uriMatchScore('([unclosed', 'https://example.com/', 'regex')).toBe(0);
+    expect(uriMatchScore('a'.repeat(501), 'https://aaaa.example/', 'regex')).toBe(0);
+  });
+
+  it('no rule lets an https login onto a plain-http page', () => {
+    for (const match of ['domain', 'host', 'startsWith', 'exact']) {
+      expect(uriMatchScore('https://example.com/', 'http://example.com/', match), match).toBe(0);
+    }
+  });
+
+  it('never matches nothing, and an unknown rule is read as the default', () => {
+    expect(uriMatchScore('https://example.com', 'https://example.com', 'never')).toBe(0);
+    expect(uriMatchScore('https://example.com', 'https://sub.example.com', 'made-up')).toBe(1);
+    expect(
+      loginMatchScore(
+        { type: 'login', login: { uris: ['https://example.com'] } },
+        'https://example.com'
+      )
+    ).toBe(2);
+  });
+
+  it('a narrow rule on one URI does not narrow the others', () => {
+    const item = {
+      type: 'login',
+      login: {
+        uris: [
+          { uri: 'https://example.com/only-here', match: 'exact' },
+          { uri: 'https://other.example', match: 'domain' },
+        ],
+      },
+    };
+    expect(loginMatchScore(item, 'https://example.com/elsewhere')).toBe(0);
+    expect(loginMatchScore(item, 'https://login.other.example/')).toBe(1);
+  });
+});

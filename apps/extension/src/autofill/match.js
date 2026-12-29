@@ -14,6 +14,13 @@
  *   (`github.io`, `co.uk`), because "everything under co.uk" is not a site.
  * - A login saved on https is never filled into a plain-http page.
  *
+ * A saved URI can carry a narrower rule, which is how Bitwarden pins a login
+ * (and what an import from it brings along): `exact` fills on that one URL,
+ * `startsWith` under that prefix, `host` on that host and port only, `regex`
+ * where the pattern matches, and `never` nowhere. A rule only ever narrows:
+ * none of them can make a login fill somewhere the default would refuse on
+ * the grounds of a downgrade to plain http.
+ *
  * Cards are not bound to a site (you pay on many), so they only need a secure
  * page.
  */
@@ -77,20 +84,82 @@ export function isSecurePage(pageUrl) {
   return page.protocol === 'https:' || isLocalHost(page.host);
 }
 
+/** The rules a saved URI can carry. Anything else is read as `domain`. */
+export const URI_MATCH_RULES = Object.freeze(['domain', 'host', 'startsWith', 'exact', 'regex', 'never']);
+
+/** Longest regex rule that will be compiled. A real one is a line, not a page. */
+const MAX_REGEX_LENGTH = 500;
+
 /**
- * How well one saved URI matches a page: 2 for the same host, 1 for a
- * subdomain/parent relationship, 0 for no match.
+ * A saved URI or page URL as a full, normalised http(s) URL without its
+ * fragment, or null. A bare host is read as https, as in {@link parseUrl}.
+ */
+function fullUrl(value) {
+  if (typeof value !== 'string') return null;
+  let raw = value.trim();
+  if (!raw) return null;
+  if (!/^[a-z][a-z0-9+.-]*:/i.test(raw)) raw = `https://${raw}`;
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') return null;
+  url.hash = '';
+  return url;
+}
+
+/**
+ * How well one saved URI matches a page: 2 for the same host (or a narrower
+ * rule that matched), 1 for a subdomain/parent relationship, 0 for no match.
  * @param {string} savedUri
  * @param {string} pageUrl
+ * @param {string} [rule] one of {@link URI_MATCH_RULES}; default `domain`
  */
-export function uriMatchScore(savedUri, pageUrl) {
-  const saved = parseUrl(savedUri);
+export function uriMatchScore(savedUri, pageUrl, rule = 'domain') {
+  if (rule === 'never') return 0;
+
   const page = parseUrl(pageUrl);
-  if (!saved || !page) return 0;
+  if (!page) return 0;
+  const pageSecure = page.protocol === 'https:' || isLocalHost(page.host);
+
+  if (rule === 'regex') {
+    // The pattern says nothing reliable about the scheme, so a regex rule is
+    // only honoured on a secure page: it must not be the way around the
+    // no-downgrade rule below.
+    if (!pageSecure) return 0;
+    const pattern = typeof savedUri === 'string' ? savedUri : '';
+    if (!pattern || pattern.length > MAX_REGEX_LENGTH) return 0;
+    const target = fullUrl(pageUrl);
+    if (!target) return 0;
+    try {
+      return new RegExp(pattern, 'i').test(target.href) ? 2 : 0;
+    } catch {
+      // A pattern that does not compile matches nothing.
+      return 0;
+    }
+  }
+
+  const saved = parseUrl(savedUri);
+  if (!saved) return 0;
 
   // Never downgrade: a login saved on https stays off plain-http pages.
-  if (saved.protocol === 'https:' && page.protocol !== 'https:' && !isLocalHost(page.host)) {
-    return 0;
+  if (saved.protocol === 'https:' && !pageSecure) return 0;
+
+  if (rule === 'exact' || rule === 'startsWith' || rule === 'host') {
+    const savedFull = fullUrl(savedUri);
+    const pageFull = fullUrl(pageUrl);
+    if (!savedFull || !pageFull) return 0;
+    if (rule === 'host') {
+      // Host and port, exactly: no subdomains, and "www." is not dropped.
+      return savedFull.host === pageFull.host ? 2 : 0;
+    }
+    if (rule === 'exact') return savedFull.href === pageFull.href ? 2 : 0;
+    // The saved prefix is normalised first, which gives a bare origin its
+    // trailing slash: "https://example.com" must not be a prefix of
+    // "https://example.com.evil.test/".
+    return pageFull.href.startsWith(savedFull.href) ? 2 : 0;
   }
 
   if (saved.host === page.host) return 2;
@@ -110,8 +179,8 @@ export function loginMatchScore(item, pageUrl) {
   let best = 0;
   for (const entry of uris) {
     const uri = typeof entry === 'string' ? entry : entry?.uri;
-    if (entry?.match === 'never') continue;
-    best = Math.max(best, uriMatchScore(uri, pageUrl));
+    const rule = typeof entry === 'string' ? 'domain' : entry?.match || 'domain';
+    best = Math.max(best, uriMatchScore(uri, pageUrl, rule));
     if (best === 2) break;
   }
   return best;

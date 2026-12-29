@@ -23,6 +23,67 @@ const TYPE_LABELS = {
 const KEY_TYPES = ['ssh', 'api', 'pgp', 'certificate', 'symmetric', 'env'];
 
 /**
+ * Where a saved website may be filled. `domain` is the default: the host and
+ * its subdomains. The others narrow it, and are what an import from Bitwarden
+ * brings along (see src/autofill/match.js, which enforces them).
+ */
+export const URI_MATCH_OPTIONS = [
+  { value: 'domain', label: 'This site' },
+  { value: 'host', label: 'This host only' },
+  { value: 'startsWith', label: 'Starts with' },
+  { value: 'exact', label: 'Exact address' },
+  { value: 'regex', label: 'Regular expression' },
+  { value: 'never', label: 'Never fill' },
+];
+
+/**
+ * A login's websites as editable rows. A login can hold several, each with its
+ * own rule; a stored entry may be a bare string, which means the default rule.
+ * There is always at least one row to type into.
+ */
+export function uriRows(uris) {
+  const rows = (Array.isArray(uris) ? uris : [])
+    .map((entry) =>
+      typeof entry === 'string'
+        ? { uri: entry, match: 'domain' }
+        : { ...entry, uri: String(entry?.uri ?? ''), match: entry?.match || 'domain' }
+    )
+    .filter((row) => row.uri !== '');
+  return rows.length ? rows : [{ uri: '', match: 'domain' }];
+}
+
+/** The rows worth saving: trimmed, with the empty ones dropped. */
+export function cleanUriRows(rows) {
+  return rows
+    .map((row) => ({ ...row, uri: String(row.uri || '').trim(), match: row.match || 'domain' }))
+    .filter((row) => row.uri !== '');
+}
+
+/** Custom fields as editable rows, in the OpenCreds shape. */
+export function fieldRows(fields) {
+  return (Array.isArray(fields) ? fields : [])
+    .filter((field) => field && typeof field === 'object')
+    .map((field) => ({
+      ...field,
+      name: String(field.name ?? ''),
+      value: String(field.value ?? ''),
+      type: field.type || (field.hidden ? 'hidden' : 'text'),
+    }));
+}
+
+/** The custom fields worth saving. A row with neither a name nor a value is dropped. */
+export function cleanFieldRows(rows) {
+  return rows
+    .map((row) => {
+      const { hidden: _hidden, ...rest } = row;
+      const field = { ...rest, name: row.name.trim(), value: row.value };
+      // `hidden` mirrors the type, as the specification writes it.
+      return row.type === 'hidden' ? { ...field, hidden: true } : field;
+    })
+    .filter((field) => field.name !== '' || field.value !== '');
+}
+
+/**
  * Placeholder shown in place of a hidden password. Built rather than written as
  * a literal so credential scanners do not read a run of bullet characters
  * sitting next to `password` as a hardcoded secret.
@@ -299,11 +360,17 @@ export function VaultItemEditor({ item, type: initialType, onSave, onCancel }) {
   const [name, setName] = useState(item?.name || '');
   const [notes, setNotes] = useState(item?.notes || '');
   const [group, setGroup] = useState(() => ({ ...(item?.[type] || {}) }));
-  const [uri, setUri] = useState(item?.login?.uris?.[0]?.uri || '');
+  const [uris, setUris] = useState(() => uriRows(item?.login?.uris));
+  const [customFields, setCustomFields] = useState(() => fieldRows(item?.fields));
+  const [revealedFields, setRevealedFields] = useState(() => new Set());
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
   const setField = (key) => (value) => setGroup((g) => ({ ...g, [key]: value }));
+  const setUri = (index, change) =>
+    setUris((rows) => rows.map((row, i) => (i === index ? { ...row, ...change } : row)));
+  const setCustomField = (index, change) =>
+    setCustomFields((rows) => rows.map((row, i) => (i === index ? { ...row, ...change } : row)));
 
   const submit = async (event) => {
     event.preventDefault();
@@ -312,8 +379,15 @@ export function VaultItemEditor({ item, type: initialType, onSave, onCancel }) {
 
     const fields = { name, notes, [type]: { ...group } };
     if (type === 'login') {
-      fields.login.uris = uri ? [{ uri, match: 'domain' }] : [];
+      // Every website and its rule, not just the first: saving used to write
+      // back one address with the default rule, which dropped the rest and
+      // widened a login that had been pinned to an exact address.
+      fields.login.uris = cleanUriRows(uris);
     }
+    // Only touched when there is something to say, so an item that never had
+    // custom fields does not gain an empty list.
+    const cleanedFields = cleanFieldRows(customFields);
+    if (cleanedFields.length > 0 || Array.isArray(item?.fields)) fields.fields = cleanedFields;
 
     const res = await onSave(type, fields, item);
     setBusy(false);
@@ -341,7 +415,55 @@ export function VaultItemEditor({ item, type: initialType, onSave, onCancel }) {
         <>
           <Field label="Username" value={group.username} onChange={setField('username')} />
           <PasswordField value={group.password} onChange={setField('password')} />
-          <Field label="Website" value={uri} onChange={setUri} />
+          <div className="space-y-1.5">
+            <span className="text-[11px] font-medium text-slate-600">
+              {uris.length > 1 ? 'Websites' : 'Website'}
+            </span>
+            {uris.map((row, index) => (
+              <div key={index} className="flex gap-1.5">
+                <input
+                  type="text"
+                  value={row.uri}
+                  onChange={(e) => setUri(index, { uri: e.target.value })}
+                  aria-label={`Website ${index + 1}`}
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder="https://example.com"
+                  className="min-w-0 flex-1 rounded-lg border border-slate-300 px-2.5 py-1.5 text-sm focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500"
+                />
+                <select
+                  value={row.match}
+                  onChange={(e) => setUri(index, { match: e.target.value })}
+                  aria-label={`Where website ${index + 1} is filled`}
+                  title="Where this login is offered"
+                  className="w-[104px] shrink-0 rounded-lg border border-slate-300 px-1.5 py-1.5 text-[11px] focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500"
+                >
+                  {URI_MATCH_OPTIONS.map((option) => (
+                    <option key={option.value} value={option.value}>
+                      {option.label}
+                    </option>
+                  ))}
+                </select>
+                {uris.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => setUris((rows) => rows.filter((_, i) => i !== index))}
+                    aria-label={`Remove website ${index + 1}`}
+                    className="shrink-0 rounded-lg border border-slate-300 px-2 text-slate-500 hover:bg-slate-50"
+                  >
+                    ×
+                  </button>
+                )}
+              </div>
+            ))}
+            <button
+              type="button"
+              onClick={() => setUris((rows) => [...rows, { uri: '', match: 'domain' }])}
+              className="text-[11px] font-medium text-primary-600 hover:underline"
+            >
+              + Add website
+            </button>
+          </div>
           <Field
             label="Authenticator key (optional)"
             value={group.totp}
@@ -504,6 +626,79 @@ export function VaultItemEditor({ item, type: initialType, onSave, onCancel }) {
           className="mt-0.5 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-sm focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500"
         />
       </label>
+
+      <div className="space-y-1.5">
+        {customFields.length > 0 && (
+          <span className="text-[11px] font-medium text-slate-600">Custom fields</span>
+        )}
+        {customFields.map((row, index) => {
+          const hidden = row.type === 'hidden';
+          const revealed = revealedFields.has(index);
+          return (
+            <div key={index} className="flex gap-1.5">
+              <input
+                type="text"
+                value={row.name}
+                onChange={(e) => setCustomField(index, { name: e.target.value })}
+                aria-label={`Custom field ${index + 1} name`}
+                placeholder="Name"
+                autoComplete="off"
+                spellCheck={false}
+                className="w-[92px] shrink-0 rounded-lg border border-slate-300 px-2 py-1.5 text-xs focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500"
+              />
+              <input
+                type={hidden && !revealed ? 'password' : 'text'}
+                value={row.value}
+                onChange={(e) => setCustomField(index, { value: e.target.value })}
+                aria-label={`Custom field ${index + 1} value`}
+                placeholder="Value"
+                autoComplete="off"
+                spellCheck={false}
+                className="min-w-0 flex-1 rounded-lg border border-slate-300 px-2 py-1.5 font-mono text-xs focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  if (!hidden) {
+                    setCustomField(index, { type: 'hidden' });
+                    return;
+                  }
+                  setRevealedFields((set) => {
+                    const next = new Set(set);
+                    if (next.has(index)) next.delete(index);
+                    else next.add(index);
+                    return next;
+                  });
+                }}
+                title={hidden ? 'Show or hide this value' : 'Keep this value hidden'}
+                className="shrink-0 rounded-lg border border-slate-300 px-2 text-[10px] text-slate-600 hover:bg-slate-50"
+              >
+                {hidden ? (revealed ? 'Hide' : 'Show') : 'Mask'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setCustomFields((rows) => rows.filter((_, i) => i !== index));
+                  setRevealedFields(new Set());
+                }}
+                aria-label={`Remove custom field ${index + 1}`}
+                className="shrink-0 rounded-lg border border-slate-300 px-2 text-slate-500 hover:bg-slate-50"
+              >
+                ×
+              </button>
+            </div>
+          );
+        })}
+        <button
+          type="button"
+          onClick={() =>
+            setCustomFields((rows) => [...rows, { name: '', value: '', type: 'text' }])
+          }
+          className="text-[11px] font-medium text-primary-600 hover:underline"
+        >
+          + Add custom field
+        </button>
+      </div>
 
       {error && (
         <p className="rounded-lg bg-red-50 px-3 py-2 text-xs text-red-700" role="alert">

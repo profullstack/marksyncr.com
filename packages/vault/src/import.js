@@ -23,7 +23,8 @@
  */
 
 import { createItem } from './items.js';
-import { isBitwardenExport } from './bitwarden.js';
+import { isBitwardenExport, parseBitwardenExport } from './bitwarden.js';
+import { isBitwardenProtectedExport, isBitwardenAccountExport } from './bitwarden-crypto.js';
 import {
   isOpenCredsDatabase,
   openOpenCredsDatabase,
@@ -332,7 +333,9 @@ export function parseImport(text, { source } = {}) {
  * Cheap enough to run on a dropped file before deciding whether to ask for a
  * passphrase.
  * @param {string} text
- * @returns {'opencreds'|'bitwarden-json'|'csv'|'unknown'}
+ * @returns {'opencreds'|'bitwarden-json'|'bitwarden-protected'|'csv'|'unknown'}
+ *   `bitwarden-protected` is a password-protected Bitwarden export, which
+ *   needs its file password before anything in it can be read.
  */
 export function detectImportKind(text) {
   // A BOM written as an escape, not as the character: a literal BOM in source
@@ -348,7 +351,10 @@ export function detectImportKind(text) {
       // A Bitwarden export starts with a brace too. It used to fall through to
       // 'unknown' here, which is the whole reason importing one was impossible
       // from this page.
-      if (isBitwardenExport(parsed)) return 'bitwarden-json';
+      if (isBitwardenProtectedExport(parsed)) return 'bitwarden-protected';
+      // An account-restricted export is routed to the Bitwarden reader too, so
+      // the person is told why it cannot be opened instead of "unknown file".
+      if (isBitwardenExport(parsed) || isBitwardenAccountExport(parsed)) return 'bitwarden-json';
       return 'unknown';
     } catch {
       return 'unknown';
@@ -396,12 +402,20 @@ export async function parseOpenCredsImport(text, options = {}) {
  * file that would have had any fails its manifest instead.
  *
  * @param {string} text
- * @param {{ passphrase?: string, source?: string, key?: Uint8Array }} [options]
+ * @param {{ passphrase?: string, password?: string, source?: string, key?: Uint8Array }} [options]
+ *   `passphrase` opens an OpenCreds database; `password` (or `passphrase`) opens
+ *   a password-protected Bitwarden export.
  * @returns {Promise<{source: string|null, items: Array, folders: Array, skipped: Array, header?: Object}>}
  */
 export async function importFile(text, options = {}) {
-  if (detectImportKind(text) === 'opencreds') {
+  const kind = detectImportKind(text);
+  if (kind === 'opencreds') {
     return parseOpenCredsImport(text, options);
+  }
+  if (kind === 'bitwarden-json' || kind === 'bitwarden-protected') {
+    // A Bitwarden JSON export used to fall through to the CSV reader here and
+    // come back as "Unrecognised export format".
+    return parseBitwardenExport(text, { password: options.password ?? options.passphrase });
   }
   const parsed = parseImport(text, options.source ? { source: options.source } : {});
   return { ...parsed, folders: [] };

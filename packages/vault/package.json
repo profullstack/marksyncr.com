@@ -23,5 +23,8 @@
   },
   "devDependencies": {
     "vitest": "^4.1.11"
+  },
+  "dependencies": {
+    "@noble/hashes": "^2.5.1"
   }
 }

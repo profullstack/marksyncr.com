@@ -484,6 +484,57 @@ describe('buildItem', () => {
     expect(edited.history).toHaveLength(0);
     expect(edited.name).toBe('renamed');
   });
+
+  it('keeps the other login fields that were edited alongside the password', async () => {
+    // The editor always sends the whole login group, password included, so
+    // every login edit takes the password path. That path used to rebuild the
+    // group from the stored item, which threw away a changed username, website
+    // or authenticator key and saved only the name, the notes and the password.
+    const mod = await loadModule();
+    const original = mod.buildItem('login', {
+      name: 'Site',
+      login: { username: 'old-user', password: 'old-one', totp: '', uris: [{ uri: 'https://old.example', match: 'domain' }] },
+    });
+    const edited = mod.buildItem(
+      'login',
+      {
+        login: {
+          username: 'new-user',
+          password: 'new-one',
+          totp: 'JBSWY3DPEHPK3PXP',
+          uris: [{ uri: 'https://new.example', match: 'exact' }],
+        },
+      },
+      original
+    );
+
+    expect(edited.login).toEqual({
+      username: 'new-user',
+      password: 'new-one',
+      totp: 'JBSWY3DPEHPK3PXP',
+      uris: [{ uri: 'https://new.example', match: 'exact' }],
+    });
+    expect(edited.history.map((h) => h.password)).toEqual(['old-one']);
+
+    // The same holds when the password did not change.
+    const renamed = mod.buildItem('login', { login: { username: 'third', password: 'new-one' } }, edited);
+    expect(renamed.login.username).toBe('third');
+    expect(renamed.login.uris).toEqual([{ uri: 'https://new.example', match: 'exact' }]);
+    expect(renamed.history.map((h) => h.password)).toEqual(['old-one']);
+  });
+
+  it('carries custom fields through an edit', async () => {
+    const mod = await loadModule();
+    const original = {
+      ...mod.buildItem('login', { name: 'Bank', login: { password: 'pw' } }),
+      fields: [{ name: 'PIN', value: '1234', type: 'hidden', hidden: true }],
+    };
+    const untouched = mod.buildItem('login', { name: 'Bank 2', login: { password: 'pw' } }, original);
+    expect(untouched.fields).toEqual(original.fields);
+
+    const changed = mod.buildItem('login', { fields: [{ name: 'PIN', value: '9999', type: 'hidden', hidden: true }], login: { password: 'pw' } }, original);
+    expect(changed.fields[0].value).toBe('9999');
+  });
 });
 
 describe('changing the master password', () => {

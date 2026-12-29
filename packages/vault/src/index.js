@@ -32,6 +32,11 @@ export {
   hkdf,
   aesGcmEncrypt,
   aesGcmDecrypt,
+  sha256,
+  hmacSha256,
+  hmacSha256Verify,
+  hkdfExpand,
+  aesCbcDecrypt,
 } from './primitives.js';
 
 export {
@@ -113,7 +118,26 @@ export {
   importFile,
 } from './import.js';
 
-export { parseBitwardenJson, isBitwardenExport } from './bitwarden.js';
+export {
+  parseBitwardenJson,
+  parseBitwardenExport,
+  bitwardenExportKind,
+  isBitwardenExport,
+  BITWARDEN_ACCOUNT_EXPORT_MESSAGE,
+} from './bitwarden.js';
+
+export {
+  BW_KDF,
+  BW_KDF_BOUNDS,
+  isBitwardenProtectedExport,
+  isBitwardenAccountExport,
+  bitwardenKdfConfig,
+  deriveBitwardenKeyMaterial,
+  stretchBitwardenKey,
+  parseBitwardenEncString,
+  decryptBitwardenEncString,
+  openBitwardenProtectedExport,
+} from './bitwarden-crypto.js';
 
 export {
   SEALED_PREFIX,

@@ -255,6 +255,39 @@ export async function changeMasterPassword(currentPassword, newPassword) {
   }
 }
 
+/** How long an answer to "does this account have a vault" is trusted. */
+const EXISTS_CACHE_MS = 5 * 60 * 1000;
+const EXISTS_KEY = 'vault-exists';
+
+/**
+ * Whether this account has a vault, without requiring it to be unlocked.
+ *
+ * Asked when a login is submitted while the vault is locked, to decide whether
+ * offering to save it means anything. The answer is kept in session storage
+ * for a few minutes so that is not one request per sign-in. A signed-out or
+ * offline browser gets `false`: there is nowhere to save to.
+ * @returns {Promise<boolean>}
+ */
+export async function vaultExists() {
+  if (await getSessionKey()) return true;
+  try {
+    const stored = await browser.storage.session?.get(EXISTS_KEY);
+    const cached = stored?.[EXISTS_KEY];
+    if (cached && Date.now() - cached.at < EXISTS_CACHE_MS) return Boolean(cached.exists);
+  } catch {
+    /* fall through to asking */
+  }
+  const meta = await fetchVaultMeta().catch(() => null);
+  const exists = Boolean(meta?.exists);
+  try {
+    // A failed request is not cached: it says nothing about the account.
+    if (meta) await browser.storage.session?.set({ [EXISTS_KEY]: { at: Date.now(), exists } });
+  } catch {
+    /* not cached; asked again next time */
+  }
+  return exists;
+}
+
 /** Require an unlocked vault, or explain why the caller cannot proceed. */
 async function requireKey() {
   const key = await getSessionKey();
@@ -380,10 +413,16 @@ export function buildItem(type, fields, existing) {
   };
 
   // A changed login password goes through recordPasswordChange so the old one
-  // is kept in history rather than lost.
+  // is kept in history rather than lost. It is handed the stored login so it
+  // can see the password being replaced, but only its history is taken from
+  // the result: the rest of the login group is the merged one. Taking the
+  // group from the result as well threw away every other edit made in the same
+  // save (username, website, authenticator key), because the editor always
+  // sends the password along.
   const nextPassword = fields[type]?.password;
   if (type === 'login' && typeof nextPassword === 'string') {
-    return recordPasswordChange({ ...merged, login: { ...existing.login } }, nextPassword);
+    const recorded = recordPasswordChange({ ...merged, login: { ...existing.login } }, nextPassword);
+    return { ...recorded, login: { ...merged.login, password: nextPassword } };
   }
   return merged;
 }
