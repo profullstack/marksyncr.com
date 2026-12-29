@@ -61,6 +61,30 @@ export function filterItems(items, query) {
   });
 }
 
+/**
+ * Split the vault into the logins that belong to the page in the active tab
+ * and everything else, keeping each list in its existing order.
+ * @param {Object[]} items
+ * @param {string[]} ids ids of the matching logins, best match first
+ * @returns {{ matches: Object[], rest: Object[] }}
+ */
+export function splitMatches(items, ids) {
+  const wanted = Array.isArray(ids) ? ids : [];
+  if (wanted.length === 0) return { matches: [], rest: items };
+  const byId = new Map(items.map((item) => [item.id, item]));
+  const matches = wanted.map((id) => byId.get(id)).filter(Boolean);
+  const taken = new Set(matches.map((item) => item.id));
+  return { matches, rest: items.filter((item) => !taken.has(item.id)) };
+}
+
+/** The autofill switches, in the order they are shown. */
+export const AUTOFILL_SWITCHES = [
+  { key: 'inlineMenu', label: 'Offer to fill logins and cards in page fields' },
+  { key: 'menuOnFocus', label: 'Show suggestions as soon as a field is selected' },
+  { key: 'askToSave', label: 'Ask to save new logins and changed passwords' },
+  { key: 'askToSaveCards', label: 'Ask to save cards used at checkout' },
+];
+
 /** Logins and cards can be filled into the page; other types cannot. */
 export function isFillable(item) {
   if (item?.type === 'login') return Boolean(item.login?.password || item.login?.username);
@@ -196,7 +220,14 @@ export function VaultPanel() {
   const [editing, setEditing] = useState(null); // { item } | { type }
   const [toast, setToast] = useState('');
   const [loading, setLoading] = useState(true);
-  const [inlineMenu, setInlineMenu] = useState(true);
+  const [autofill, setAutofill] = useState({
+    inlineMenu: true,
+    menuOnFocus: true,
+    askToSave: true,
+    askToSaveCards: true,
+  });
+  const [showSettings, setShowSettings] = useState(false);
+  const [site, setSite] = useState({ host: '', ids: [] });
 
   const refreshStatus = useCallback(async () => {
     const res = await sendMessage({ type: 'VAULT_STATUS' });
@@ -214,15 +245,26 @@ export function VaultPanel() {
     }
   }, []);
 
+  /** Which saved logins belong to the page behind the popup. */
+  const loadSite = useCallback(async () => {
+    const res = await sendMessage({ type: 'AUTOFILL_ACTIVE_MATCHES' });
+    setSite(res?.success ? { host: res.host || '', ids: res.ids || [] } : { host: '', ids: [] });
+  }, []);
+
   useEffect(() => {
     (async () => {
       const res = await refreshStatus();
-      if (res?.unlocked) await loadItems(false);
+      if (res?.unlocked) {
+        await loadItems(false);
+        await loadSite();
+      }
       const prefs = await sendMessage({ type: 'AUTOFILL_GET_PREFS' });
-      if (prefs?.success) setInlineMenu(prefs.inlineMenu !== false);
+      if (prefs?.success) {
+        setAutofill(Object.fromEntries(AUTOFILL_SWITCHES.map(({ key }) => [key, prefs[key] !== false])));
+      }
       setLoading(false);
     })();
-  }, [refreshStatus, loadItems]);
+  }, [refreshStatus, loadItems, loadSite]);
 
   const notify = (message) => {
     setToast(message);
@@ -232,6 +274,7 @@ export function VaultPanel() {
   const onUnlocked = async () => {
     await refreshStatus();
     await loadItems(showTrash);
+    await loadSite();
   };
 
   const onSave = async (type, fields, existing) => {
@@ -242,6 +285,8 @@ export function VaultPanel() {
     if (res?.success) {
       setEditing(null);
       await loadItems(showTrash);
+      // A login just added or re-pointed may now belong to this page.
+      await loadSite();
       notify('Saved');
     }
     return res;
@@ -285,9 +330,9 @@ export function VaultPanel() {
     else notify(res?.error || 'Could not fill this page');
   };
 
-  const onToggleInlineMenu = async (next) => {
-    setInlineMenu(next);
-    await sendMessage({ type: 'AUTOFILL_SET_PREFS', payload: { inlineMenu: next } });
+  const onToggleAutofill = async (key, next) => {
+    setAutofill((current) => ({ ...current, [key]: next }));
+    await sendMessage({ type: 'AUTOFILL_SET_PREFS', payload: { [key]: next } });
   };
 
   const onLock = async () => {
@@ -313,14 +358,34 @@ export function VaultPanel() {
    * file chooser, can ask for a passphrase in the page, and can stay open long
    * enough to show progress.
    */
-  const onImport = () => {
+  const openOptions = (section) => {
     const api = getExtApi();
     if (!api) return;
-    if (api.runtime.openOptionsPage) api.runtime.openOptionsPage();
-    else window.open(api.runtime.getURL('options/index.html'));
+    // A tab at the section asked for: `import`, `import-bitwarden` (the import
+    // with its source already chosen) or `autofill`. The options page cannot be
+    // handed a fragment through openOptionsPage.
+    const url = api.runtime.getURL(`options/index.html#${section}`);
+    if (api.tabs?.create) api.tabs.create({ url });
+    else if (api.runtime.openOptionsPage) api.runtime.openOptionsPage();
+    else window.open(url);
   };
 
   const visible = useMemo(() => filterItems(items, query), [items, query]);
+  // The logins for this page lead the list, unless the person is searching or
+  // looking at the trash.
+  const { matches, rest } = useMemo(
+    () => (query || showTrash ? { matches: [], rest: visible } : splitMatches(visible, site.ids)),
+    [visible, site.ids, query, showTrash]
+  );
+  const rowProps = {
+    trash: showTrash,
+    onOpen: (it) => setEditing({ item: it }),
+    onCopy: (value) => copySecret(value, (err) => notify(err || 'Password copied')),
+    onFill,
+    onTrash,
+    onRestore,
+    onDelete,
+  };
 
   if (loading) {
     return (
@@ -406,29 +471,44 @@ export function VaultPanel() {
         </p>
       )}
 
+      {matches.length > 0 && (
+        <div className="space-y-1.5" aria-label={`Logins for ${site.host}`}>
+          <p className="px-1 text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+            For {site.host}
+          </p>
+          {matches.map((item) => (
+            <ItemRow key={item.id} item={item} {...rowProps} />
+          ))}
+          {rest.length > 0 && (
+            <p className="px-1 pt-1 text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+              Everything else
+            </p>
+          )}
+        </div>
+      )}
+
       <div className="space-y-1.5">
         {visible.length === 0 ? (
-          <p className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-6 text-center text-xs text-slate-500">
-            {query
-              ? 'Nothing matches that search.'
-              : showTrash
-                ? 'The trash is empty.'
-                : 'Your vault is empty. Add a login, or import from another manager.'}
-          </p>
+          <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-6 text-center text-xs text-slate-500">
+            <p>
+              {query
+                ? 'Nothing matches that search.'
+                : showTrash
+                  ? 'The trash is empty.'
+                  : 'Your vault is empty. Add a login, or bring your passwords over from another manager.'}
+            </p>
+            {!query && !showTrash && (
+              <button
+                type="button"
+                onClick={() => openOptions('import-bitwarden')}
+                className="mt-3 rounded-lg bg-primary-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-primary-700"
+              >
+                Import from Bitwarden
+              </button>
+            )}
+          </div>
         ) : (
-          visible.map((item) => (
-            <ItemRow
-              key={item.id}
-              item={item}
-              trash={showTrash}
-              onOpen={(it) => setEditing({ item: it })}
-              onCopy={(value) => copySecret(value, (err) => notify(err || 'Password copied'))}
-              onFill={onFill}
-              onTrash={onTrash}
-              onRestore={onRestore}
-              onDelete={onDelete}
-            />
-          ))
+          rest.map((item) => <ItemRow key={item.id} item={item} {...rowProps} />)
         )}
       </div>
 
@@ -447,13 +527,23 @@ export function VaultPanel() {
         </button>
 
         {!showTrash && (
-          <button
-            type="button"
-            onClick={onImport}
-            className="text-xs font-medium text-primary-600 hover:underline"
-          >
-            Import
-          </button>
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() => setShowSettings((open) => !open)}
+              aria-expanded={showSettings}
+              className="text-xs font-medium text-slate-600 hover:text-slate-900"
+            >
+              Autofill
+            </button>
+            <button
+              type="button"
+              onClick={() => openOptions('import')}
+              className="text-xs font-medium text-primary-600 hover:underline"
+            >
+              Import
+            </button>
+          </div>
         )}
       </div>
 
@@ -463,19 +553,34 @@ export function VaultPanel() {
         </p>
       )}
 
-      {!showTrash && (
-        <label className="flex items-start gap-2 px-1 text-xs text-slate-600">
-          <input
-            type="checkbox"
-            checked={inlineMenu}
-            onChange={(e) => onToggleInlineMenu(e.target.checked)}
-            className="mt-0.5"
-          />
-          <span>
-            Offer to fill logins and cards in page fields. Shortcut: Ctrl+Shift+L (⌘+Shift+L on
-            Mac) fills the login for the current site.
-          </span>
-        </label>
+      {!showTrash && showSettings && (
+        <div className="space-y-1.5 rounded-lg border border-slate-200 bg-slate-50 p-2.5">
+          {AUTOFILL_SWITCHES.map(({ key, label }) => (
+            <label key={key} className="flex items-start gap-2 text-xs text-slate-700">
+              <input
+                type="checkbox"
+                checked={autofill[key]}
+                // Suggestions on focus mean nothing with the in-field offer off.
+                disabled={key === 'menuOnFocus' && !autofill.inlineMenu}
+                onChange={(e) => onToggleAutofill(key, e.target.checked)}
+                className="mt-0.5"
+              />
+              <span>{label}</span>
+            </label>
+          ))}
+          <p className="text-[11px] leading-relaxed text-slate-500">
+            Ctrl+Shift+L (⌘+Shift+L on Mac) fills the login for the current site. Sites you chose
+            never to save for are listed in{' '}
+            <button
+              type="button"
+              onClick={() => openOptions('autofill')}
+              className="font-medium text-primary-600 hover:underline"
+            >
+              Settings
+            </button>
+            .
+          </p>
+        </div>
       )}
 
       <p className="px-1 text-[11px] leading-relaxed text-slate-400">

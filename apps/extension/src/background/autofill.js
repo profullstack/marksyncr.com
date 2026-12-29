@@ -20,7 +20,7 @@
  */
 
 import browser from 'webextension-polyfill';
-import { getUnlockedItems } from './vault-session.js';
+import { getUnlockedItems, vaultExists } from './vault-session.js';
 import {
   loginMatchScore,
   isSecurePage,
@@ -33,15 +33,45 @@ import {
 export const AUTOFILL_PREFS_KEY = 'autofill-prefs';
 export const AUTOFILL_COMMAND = 'autofill';
 
-/** @returns {Promise<{ inlineMenu: boolean }>} */
-export async function getAutofillPrefs() {
-  const stored = await browser.storage.local.get(AUTOFILL_PREFS_KEY);
-  const prefs = stored?.[AUTOFILL_PREFS_KEY] || {};
-  return { inlineMenu: prefs.inlineMenu !== false };
+/**
+ * Every autofill preference and its default. All are on unless turned off:
+ *
+ * - inlineMenu      show the MarkSyncr button in login and payment fields
+ * - menuOnFocus     open the suggestions as soon as such a field is focused,
+ *                   rather than waiting for a click on the button
+ * - askToSave       offer to save a login, or update a saved password, after
+ *                   one is submitted
+ * - askToSaveCards  offer to save a card after it is used at a checkout
+ */
+export const AUTOFILL_PREF_DEFAULTS = Object.freeze({
+  inlineMenu: true,
+  menuOnFocus: true,
+  askToSave: true,
+  askToSaveCards: true,
+});
+
+function normalizePrefs(raw) {
+  const out = {};
+  for (const key of Object.keys(AUTOFILL_PREF_DEFAULTS)) out[key] = raw?.[key] !== false;
+  return out;
 }
 
-export async function setAutofillPrefs(prefs) {
-  const next = { inlineMenu: prefs?.inlineMenu !== false };
+/** @returns {Promise<{ inlineMenu: boolean, menuOnFocus: boolean, askToSave: boolean, askToSaveCards: boolean }>} */
+export async function getAutofillPrefs() {
+  const stored = await browser.storage.local.get(AUTOFILL_PREFS_KEY);
+  return normalizePrefs(stored?.[AUTOFILL_PREFS_KEY]);
+}
+
+/**
+ * Change some preferences, leaving the rest as they are. A caller that toggles
+ * one switch must not reset the others to their defaults.
+ * @param {Object} change any subset of {@link AUTOFILL_PREF_DEFAULTS}, as booleans
+ */
+export async function setAutofillPrefs(change) {
+  const next = await getAutofillPrefs();
+  for (const key of Object.keys(AUTOFILL_PREF_DEFAULTS)) {
+    if (typeof change?.[key] === 'boolean') next[key] = change[key];
+  }
   await browser.storage.local.set({ [AUTOFILL_PREFS_KEY]: next });
   return { success: true, ...next };
 }
@@ -93,7 +123,7 @@ export function candidatesFor(items, kind, pageUrl) {
 }
 
 /** Only our own content scripts, in a real tab, may ask for values. */
-function frameUrl(sender) {
+export function frameUrl(sender) {
   if (!sender?.tab || typeof sender.url !== 'string') return null;
   if (sender.id && sender.id !== browser.runtime.id) return null;
   return sender.url;
@@ -110,15 +140,37 @@ export async function queryForFrame(payload, sender) {
   const kind = payload?.kind === 'card' ? 'card' : 'login';
 
   const res = await getUnlockedItems();
-  if (!res.success) return { success: false, locked: Boolean(res.locked), error: res.error };
+  if (!res.success) {
+    // "Locked" is also what a browser with no vault at all looks like: one
+    // that only syncs bookmarks, or is signed out. There is nothing to unlock
+    // there, so there is nothing to offer, and a sign-in page must not grow a
+    // "vault is locked" menu for someone who never made a vault.
+    if (res.locked && !(await vaultExists())) return { success: true, kind, items: [] };
+    return { success: false, locked: Boolean(res.locked), error: res.error };
+  }
 
   const insecure = kind === 'card' && !isSecurePage(url);
   const matches = candidatesFor(res.items, kind, url).map(summarize);
   return { success: true, kind, items: matches, insecure };
 }
 
+/**
+ * Whether a message came from one of this extension's own pages (the popup,
+ * the options page) rather than from a content script.
+ *
+ * Not `!sender.tab`: the options page is opened in a tab and has one. What
+ * tells them apart is the sender's URL, which the browser sets. A content
+ * script's is the web page it runs in; ours start with the extension's own
+ * origin, which no web page can have.
+ */
+export function isExtensionPage(sender) {
+  if (!sender || (sender.id && sender.id !== browser.runtime.id)) return false;
+  const base = browser.runtime.getURL('');
+  return Boolean(base) && typeof sender.url === 'string' && sender.url.startsWith(base);
+}
+
 /** The URL of a tab's top frame, as our own content script there reports it. */
-async function topFrameUrl(tabId) {
+export async function topFrameUrl(tabId) {
   try {
     const res = await browser.tabs.sendMessage(tabId, { type: 'AUTOFILL_TOP_URL' }, { frameId: 0 });
     return typeof res?.url === 'string' ? res.url : null;
@@ -132,7 +184,7 @@ async function topFrameUrl(tabId) {
  * may when it is on the same site as the page, belongs to a payment processor,
  * or is where the user just picked the card from the menu (`direct`).
  */
-async function cardFrameAllowed(sender, payload) {
+export async function cardFrameAllowed(sender, payload) {
   if (!sender.frameId) return true;
   if (payload?.direct === true) return true;
   if (isPaymentFrame(sender.url)) return true;
@@ -241,6 +293,64 @@ export async function fillCardAllFrames(payload, sender) {
   return triggerInTab(sender.tab.id, { itemId: payload?.itemId, kind: 'card' });
 }
 
+/**
+ * A card field was focused in a frame too small to show a menu in.
+ *
+ * Split checkouts put the card number, expiry and CVC in separate iframes a
+ * few pixels tall, where the in-field menu would be clipped to nothing. The
+ * frame asks for the offer to be shown in the top frame instead; picking a
+ * card there fills every frame through the usual per-frame checks.
+ *
+ * Only display metadata is relayed, and only for a frame a card could be
+ * filled into anyway, so an unrelated frame cannot make the page ask.
+ */
+export async function offerCardInTop(sender) {
+  const url = frameUrl(sender);
+  if (!url || !sender.frameId) return { success: false };
+  if (!isSecurePage(url) || !(await cardFrameAllowed(sender, {}))) return { success: false };
+  const top = await topFrameUrl(sender.tab.id);
+  if (!top || !isSecurePage(top)) return { success: false };
+
+  const res = await getUnlockedItems();
+  if (!res.success && !res.locked) return { success: false };
+  if (!res.success && !(await vaultExists())) return { success: true, shown: false };
+  const items = res.success ? candidatesFor(res.items, 'card', url).map(summarize) : [];
+  if (res.success && items.length === 0) return { success: true, shown: false };
+
+  try {
+    // The top frame says whether it took the offer up. It may not: a save
+    // question may be showing, or the person may have closed the offer. The
+    // frame that asked then keeps its own in-field button.
+    const answer = await browser.tabs.sendMessage(
+      sender.tab.id,
+      { type: 'AUTOFILL_OFFER', kind: 'card', items, locked: !res.success },
+      { frameId: 0 }
+    );
+    return { success: true, shown: Boolean(answer?.shown) };
+  } catch {
+    return { success: false };
+  }
+}
+
+/**
+ * Which vault logins belong to the page in the active tab, for the popup's
+ * "for this site" list. Ids only: the popup already holds the items.
+ */
+export async function matchesForActiveTab(sender) {
+  if (!isExtensionPage(sender)) return { success: false, error: 'Not allowed' };
+  const tab = await activeTab();
+  if (!tab?.id) return { success: true, host: '', ids: [] };
+  // The popup opening grants activeTab, which exposes the URL; where it does
+  // not, the page's own content script is asked.
+  const url = (typeof tab.url === 'string' && tab.url) || (await topFrameUrl(tab.id));
+  const host = parseUrl(url)?.host || '';
+  if (!host) return { success: true, host: '', ids: [] };
+
+  const res = await getUnlockedItems();
+  if (!res.success) return { success: false, locked: Boolean(res.locked), host, ids: [] };
+  return { success: true, host, ids: candidatesFor(res.items, 'login', url).map((item) => item.id) };
+}
+
 /** "Unlock" in the in-field menu: open the popup where the vault unlocks. */
 export async function openUnlock(sender) {
   if (!frameUrl(sender)) return { success: false };
@@ -268,9 +378,15 @@ export function handleAutofillMessage(message, sender) {
       return openUnlock(sender);
     case 'AUTOFILL_ACTIVE_TAB':
       return fillActiveTab(message.payload, sender);
+    case 'AUTOFILL_OFFER_IN_TOP':
+      return offerCardInTop(sender);
+    case 'AUTOFILL_ACTIVE_MATCHES':
+      return matchesForActiveTab(sender);
     case 'AUTOFILL_GET_PREFS':
       return getAutofillPrefs().then((prefs) => ({ success: true, ...prefs }));
     case 'AUTOFILL_SET_PREFS':
+      // Preferences are changed from the popup and the options page only.
+      if (!isExtensionPage(sender)) return Promise.resolve({ success: false, error: 'Not allowed' });
       return setAutofillPrefs(message.payload);
     default:
       return undefined;

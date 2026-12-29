@@ -115,3 +115,151 @@ describe('assessPassword', () => {
     }
   });
 });
+
+describe('the logins for the page in the active tab', async () => {
+  const { splitMatches } = await import('../src/popup/components/VaultPanel.jsx');
+
+  it('lead the list, in match order, and are not repeated below', () => {
+    const { matches, rest } = splitMatches(items, ['3', '1']);
+    expect(matches.map((i) => i.id)).toEqual(['3', '1']);
+    expect(rest.map((i) => i.id)).toEqual(['2']);
+  });
+
+  it('leave the list alone when nothing matches or an id is unknown', () => {
+    expect(splitMatches(items, [])).toEqual({ matches: [], rest: items });
+    expect(splitMatches(items, undefined).rest).toHaveLength(3);
+    expect(splitMatches(items, ['gone']).matches).toEqual([]);
+    expect(splitMatches(items, ['gone']).rest).toHaveLength(3);
+  });
+});
+
+describe('editing a login keeps all of it', async () => {
+  const { uriRows, cleanUriRows, fieldRows, cleanFieldRows, URI_MATCH_OPTIONS } =
+    await import('../src/popup/components/vault/VaultItemEditor.jsx');
+
+  it('shows every website with its rule, and always one row to type in', () => {
+    expect(uriRows(undefined)).toEqual([{ uri: '', match: 'domain' }]);
+    expect(uriRows([])).toEqual([{ uri: '', match: 'domain' }]);
+    expect(
+      uriRows([
+        'https://a.example',
+        { uri: 'https://b.example/login', match: 'exact' },
+        { uri: 'https://c.example' },
+      ])
+    ).toEqual([
+      { uri: 'https://a.example', match: 'domain' },
+      { uri: 'https://b.example/login', match: 'exact' },
+      { uri: 'https://c.example', match: 'domain' },
+    ]);
+  });
+
+  it('saves them all back, trimmed, dropping the blank ones', () => {
+    const rows = [
+      { uri: ' https://a.example ', match: 'domain' },
+      { uri: '', match: 'domain' },
+      { uri: 'https://b.example/login', match: 'exact' },
+    ];
+    expect(cleanUriRows(rows)).toEqual([
+      { uri: 'https://a.example', match: 'domain' },
+      { uri: 'https://b.example/login', match: 'exact' },
+    ]);
+    // An unedited login comes back exactly as it went in.
+    const stored = [
+      { uri: 'https://a.example', match: 'host' },
+      { uri: '^https://x', match: 'regex' },
+    ];
+    expect(cleanUriRows(uriRows(stored))).toEqual(stored);
+  });
+
+  it('offers every rule the matcher enforces', async () => {
+    const { URI_MATCH_RULES } = await import('../src/autofill/match.js');
+    expect(URI_MATCH_OPTIONS.map((o) => o.value).sort()).toEqual([...URI_MATCH_RULES].sort());
+  });
+
+  it('round-trips custom fields, hidden ones included', () => {
+    const stored = [
+      { name: 'PIN', value: '1234', type: 'hidden', hidden: true },
+      { name: 'Member no', value: 'A-4417', type: 'text' },
+      { name: 'Paperless', value: 'true', type: 'boolean' },
+    ];
+    expect(cleanFieldRows(fieldRows(stored))).toEqual(stored);
+    expect(fieldRows(undefined)).toEqual([]);
+    expect(fieldRows([null, 'x', { name: 'ok' }])).toEqual([
+      { name: 'ok', value: '', type: 'text' },
+    ]);
+  });
+
+  it('drops an empty custom field and keeps `hidden` in step with the type', () => {
+    const rows = [
+      { name: ' Answer ', value: ' Rex ', type: 'hidden' },
+      { name: '', value: '', type: 'text' },
+      { name: 'Was hidden', value: 'v', type: 'text', hidden: true },
+    ];
+    expect(cleanFieldRows(rows)).toEqual([
+      { name: 'Answer', value: ' Rex ', type: 'hidden', hidden: true },
+      { name: 'Was hidden', value: 'v', type: 'text' },
+    ]);
+  });
+});
+
+describe('describing an import before it is made', async () => {
+  const { describeImport, sourceFromHash } = await import('../src/options/VaultImport.jsx');
+
+  it('says what will be imported', () => {
+    const parsed = {
+      items: [
+        { type: 'login' },
+        { type: 'login' },
+        { type: 'card' },
+        { type: 'identity' },
+        { type: 'key' },
+      ],
+      skipped: [],
+    };
+    expect(describeImport(parsed)).toMatchObject({
+      total: 5,
+      counts: ['2 logins', '1 card', '1 identity', '1 key'],
+      notes: [],
+    });
+  });
+
+  it('says what cannot come across', () => {
+    const parsed = {
+      items: [{ type: 'login' }],
+      skipped: [{ row: 3, reason: 'Unknown Bitwarden item type 9' }],
+      summary: {
+        inFolders: 4,
+        folderCount: 2,
+        passkeys: 1,
+        attachments: 2,
+        customFields: 3,
+        totp: 1,
+      },
+    };
+    const described = describeImport(parsed);
+    expect(described.notes[0]).toBe(
+      '4 items were in 2 folders. Folders are not brought over; the items are.'
+    );
+    expect(described.notes[1]).toMatch(/^1 login has a passkey\./);
+    expect(described.notes[2]).toMatch(/^2 items have file attachments/);
+    expect(described.notes[3]).toBe('3 custom fields are kept.');
+    expect(described.notes[4]).toBe('1 authenticator key is kept.');
+    const marked = describeImport({ items: [{ type: 'login' }], summary: { reprompt: 2 } });
+    expect(marked.notes[0]).toMatch(/^2 items were set to ask for your master password again/);
+    expect(marked.notes[0]).toMatch(/does not do that yet/);
+    expect(described.skipped).toHaveLength(1);
+  });
+
+  it('copes with nothing', () => {
+    expect(describeImport(null)).toEqual({ total: 0, counts: [], notes: [], skipped: [] });
+  });
+
+  it('reads the source the popup linked to', () => {
+    expect(sourceFromHash('#import-bitwarden')).toBe('bitwarden');
+    expect(sourceFromHash('#import-opencreds')).toBe('opencreds');
+    expect(sourceFromHash('#import-csv')).toBe('csv');
+    expect(sourceFromHash('#import')).toBe('bitwarden');
+    expect(sourceFromHash('#import-<script>')).toBe('bitwarden');
+    expect(sourceFromHash('')).toBe('bitwarden');
+  });
+});

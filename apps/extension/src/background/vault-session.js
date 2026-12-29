@@ -180,6 +180,8 @@ export async function setupVault(password) {
   }
 
   await setSessionKey(userKey);
+  // Any "no vault" remembered from before this moment is now wrong.
+  await rememberVaultExists(true);
   await ensureSyncKey().catch(() => {});
   return { success: true, unlocked: true, recoveryKey };
 }
@@ -253,6 +255,48 @@ export async function changeMasterPassword(currentPassword, newPassword) {
   } catch (err) {
     return { success: false, error: err.message || 'Incorrect password' };
   }
+}
+
+/** How long an answer to "does this account have a vault" is trusted. */
+const EXISTS_CACHE_MS = 5 * 60 * 1000;
+/** How long before asking again after the question could not be answered. */
+const EXISTS_RETRY_MS = 60 * 1000;
+const EXISTS_KEY = 'vault-exists';
+
+async function rememberVaultExists(exists, ttl = EXISTS_CACHE_MS) {
+  try {
+    await browser.storage.session?.set({ [EXISTS_KEY]: { at: Date.now(), exists, ttl } });
+  } catch {
+    /* not cached; asked again next time */
+  }
+}
+
+/**
+ * Whether this account has a vault, without requiring it to be unlocked.
+ *
+ * Asked when the vault is locked and something would otherwise be offered: a
+ * login to save, or "unlock to fill". A browser that only syncs bookmarks has
+ * no vault and is "locked" forever, and must not be shown either. The answer
+ * is kept in session storage for a few minutes so this is not one request per
+ * sign-in page. A signed-out or offline browser gets `false`, remembered for a
+ * minute: there is nowhere to save to, and no reason to ask on every field.
+ * @returns {Promise<boolean>}
+ */
+export async function vaultExists() {
+  if (await getSessionKey()) return true;
+  try {
+    const stored = await browser.storage.session?.get(EXISTS_KEY);
+    const cached = stored?.[EXISTS_KEY];
+    if (cached && Date.now() - cached.at < (cached.ttl || EXISTS_CACHE_MS)) {
+      return Boolean(cached.exists);
+    }
+  } catch {
+    /* fall through to asking */
+  }
+  const meta = await fetchVaultMeta().catch(() => null);
+  const exists = Boolean(meta?.exists);
+  await rememberVaultExists(exists, meta ? EXISTS_CACHE_MS : EXISTS_RETRY_MS);
+  return exists;
 }
 
 /** Require an unlocked vault, or explain why the caller cannot proceed. */
@@ -380,10 +424,16 @@ export function buildItem(type, fields, existing) {
   };
 
   // A changed login password goes through recordPasswordChange so the old one
-  // is kept in history rather than lost.
+  // is kept in history rather than lost. It is handed the stored login so it
+  // can see the password being replaced, but only its history is taken from
+  // the result: the rest of the login group is the merged one. Taking the
+  // group from the result as well threw away every other edit made in the same
+  // save (username, website, authenticator key), because the editor always
+  // sends the password along.
   const nextPassword = fields[type]?.password;
   if (type === 'login' && typeof nextPassword === 'string') {
-    return recordPasswordChange({ ...merged, login: { ...existing.login } }, nextPassword);
+    const recorded = recordPasswordChange({ ...merged, login: { ...existing.login } }, nextPassword);
+    return { ...recorded, login: { ...merged.login, password: nextPassword } };
   }
   return merged;
 }

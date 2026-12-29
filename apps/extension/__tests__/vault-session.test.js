@@ -484,6 +484,57 @@ describe('buildItem', () => {
     expect(edited.history).toHaveLength(0);
     expect(edited.name).toBe('renamed');
   });
+
+  it('keeps the other login fields that were edited alongside the password', async () => {
+    // The editor always sends the whole login group, password included, so
+    // every login edit takes the password path. That path used to rebuild the
+    // group from the stored item, which threw away a changed username, website
+    // or authenticator key and saved only the name, the notes and the password.
+    const mod = await loadModule();
+    const original = mod.buildItem('login', {
+      name: 'Site',
+      login: { username: 'old-user', password: 'old-one', totp: '', uris: [{ uri: 'https://old.example', match: 'domain' }] },
+    });
+    const edited = mod.buildItem(
+      'login',
+      {
+        login: {
+          username: 'new-user',
+          password: 'new-one',
+          totp: 'JBSWY3DPEHPK3PXP',
+          uris: [{ uri: 'https://new.example', match: 'exact' }],
+        },
+      },
+      original
+    );
+
+    expect(edited.login).toEqual({
+      username: 'new-user',
+      password: 'new-one',
+      totp: 'JBSWY3DPEHPK3PXP',
+      uris: [{ uri: 'https://new.example', match: 'exact' }],
+    });
+    expect(edited.history.map((h) => h.password)).toEqual(['old-one']);
+
+    // The same holds when the password did not change.
+    const renamed = mod.buildItem('login', { login: { username: 'third', password: 'new-one' } }, edited);
+    expect(renamed.login.username).toBe('third');
+    expect(renamed.login.uris).toEqual([{ uri: 'https://new.example', match: 'exact' }]);
+    expect(renamed.history.map((h) => h.password)).toEqual(['old-one']);
+  });
+
+  it('carries custom fields through an edit', async () => {
+    const mod = await loadModule();
+    const original = {
+      ...mod.buildItem('login', { name: 'Bank', login: { password: 'pw' } }),
+      fields: [{ name: 'PIN', value: '1234', type: 'hidden', hidden: true }],
+    };
+    const untouched = mod.buildItem('login', { name: 'Bank 2', login: { password: 'pw' } }, original);
+    expect(untouched.fields).toEqual(original.fields);
+
+    const changed = mod.buildItem('login', { fields: [{ name: 'PIN', value: '9999', type: 'hidden', hidden: true }], login: { password: 'pw' } }, original);
+    expect(changed.fields[0].value).toBe('9999');
+  });
 });
 
 describe('changing the master password', () => {
@@ -532,4 +583,58 @@ describe('recovery', () => {
     const res = await mod.recoverVault('AAAAA-BBBBB-CCCCC-DDDDD-EEEEE-FFFFF-11111-22222', 'new-password-here');
     expect(res.success).toBe(false);
   }, 30_000);
+});
+
+describe('whether there is a vault at all', () => {
+  // A browser that only syncs bookmarks has no vault and no session key, which
+  // looks exactly like "locked". This is what tells them apart, so that a
+  // sign-in page is not told to offer "unlock your vault" to someone who never
+  // made one.
+  const api = async () => import('../src/lib/vault-api.js');
+
+  it('is false with no vault, and asks the server once, not on every field', async () => {
+    const mod = await loadModule();
+    const { fetchVaultMeta } = await api();
+    fetchVaultMeta.mockClear();
+    expect(await mod.vaultExists()).toBe(false);
+    expect(await mod.vaultExists()).toBe(false);
+    expect(await mod.vaultExists()).toBe(false);
+    expect(fetchVaultMeta).toHaveBeenCalledTimes(1);
+  });
+
+  it('is true for a locked vault', async () => {
+    const mod = await loadModule();
+    await mod.setupVault(PASSWORD);
+    await mod.lockVault();
+    expect(await mod.vaultExists()).toBe(true);
+  }, 30_000);
+
+  it('turns true the moment a vault is made, whatever was remembered before', async () => {
+    const mod = await loadModule();
+    expect(await mod.vaultExists()).toBe(false);
+    await mod.setupVault(PASSWORD);
+    await mod.lockVault();
+    expect(await mod.vaultExists()).toBe(true);
+  }, 30_000);
+
+  it('is false when the server cannot be asked, and tries again after a minute', async () => {
+    const mod = await loadModule();
+    const { fetchVaultMeta } = await api();
+    serverRef.meta = { anything: true };
+    fetchVaultMeta.mockClear();
+    fetchVaultMeta.mockResolvedValueOnce(null);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
+      expect(await mod.vaultExists()).toBe(false);
+      // Signed out or offline: not asked again on the next field.
+      expect(await mod.vaultExists()).toBe(false);
+      expect(fetchVaultMeta).toHaveBeenCalledTimes(1);
+      vi.setSystemTime(new Date('2026-01-01T00:01:01Z'));
+      expect(await mod.vaultExists()).toBe(true);
+      expect(fetchVaultMeta).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

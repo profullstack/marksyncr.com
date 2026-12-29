@@ -72,19 +72,56 @@ stripped by `scripts/build.js` before packaging, so it is not in the submitted
 ZIP and needs no justification. Confirm this in the build log — it prints
 `Stripped 1 localhost host permission(s)`.
 
+### Content script on every site
+
+Since v0.9.0 the manifest declares one content script, `autofill/index.js`, on
+`http://*/*` and `https://*/*` in all frames. Since v0.10.0 it also notices a
+sign-in or payment form being submitted. It adds no permission, so it does not
+by itself re-open the publish gate, but Chrome reviews a script on all sites in
+depth and the listing has to say what it does:
+
+> Finds sign-in and payment fields so the logins and cards a user saved in their
+> MarkSyncr vault can be offered for filling, and, when the user submits a
+> sign-in or payment form, offers to save what they typed into the vault.
+> Nothing is filled and nothing is saved unless the user chooses it. What is
+> typed is passed only to the extension's own background process, where it is
+> encrypted with a key derived from the user's vault password before it is
+> stored. MarkSyncr's servers receive ciphertext they cannot read.
+
+What that claim rests on, in the code, for whoever has to stand behind it:
+
+- The script decides nothing. Which login may be filled where is decided in the
+  background against the URL the browser reports for the frame
+  (`src/background/autofill.js`, `src/autofill/match.js`).
+- A captured password or card number goes to the background and is never sent
+  back to a page; the page-side question is given a host, a username, a card
+  brand and last four digits (`src/background/autofill-save.js`).
+- Pending questions are held in `storage.session`: memory only, closed to
+  content scripts, gone when the browser closes or after five minutes.
+- Cards are read and filled on secure pages only, and only in the top frame, a
+  same-site frame or a payment processor's frame.
+
 ### Data usage
 
 Check these against the code rather than against this table; the disclosures are
 a legal statement, not a formality.
 
 - **Authentication information** — collected. OAuth tokens for the chosen
-  backend, and MarkSyncr Cloud session tokens.
+  backend, MarkSyncr Cloud session tokens, and the logins a user saves in the
+  vault. Vault items are encrypted on the device and stored as ciphertext, but
+  "encrypted" is not "not collected": tick it.
+- **Financial and payment information** — collected, when a user saves a payment
+  card in the vault. Stored as ciphertext, exactly as logins are. This line said
+  "not collected" until v0.10.0, which stopped being true when the vault gained
+  cards; correct it in the dashboard.
 - **Personally identifiable information** — collected. The account email address,
-  for MarkSyncr Cloud accounts.
+  for MarkSyncr Cloud accounts, and whatever a user puts in a vault identity.
 - **Website content** — collected. Bookmark titles and URLs, which are the thing
   being synced.
-- **Not** collected: health, financial, location, personal communications, web
-  browsing activity (the blockers are declarative and observe no browsing).
+- **Not** collected: health, location, personal communications, web browsing
+  activity. The blockers are declarative and observe no browsing; the autofill
+  script reports nothing about a page unless the user submits a sign-in or
+  payment form on it, and then only to the user's own vault.
 
 Also tick the three certifications: data is not sold to third parties, is not
 used for purposes unrelated to the single purpose above, and is not used to

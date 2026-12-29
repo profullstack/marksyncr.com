@@ -203,3 +203,103 @@ export async function aesGcmDecrypt(key, iv, ciphertext, aad) {
   const plaintext = await subtle().decrypt(params, cryptoKey, ciphertext);
   return new Uint8Array(plaintext);
 }
+
+/* ---------- primitives used only to read other products' exports ----------
+   Nothing below protects a MarkSyncr vault. A vault is AES-GCM under HKDF-derived
+   keys, above. These exist because a Bitwarden password-protected export is
+   AES-CBC with a separate HMAC, keyed by an expand-only HKDF, and reading one
+   means speaking its construction exactly. */
+
+/**
+ * SHA-256.
+ * @param {Uint8Array} bytes
+ * @returns {Promise<Uint8Array>} 32 bytes
+ */
+export async function sha256(bytes) {
+  return new Uint8Array(await subtle().digest('SHA-256', bytes));
+}
+
+/** @param {Uint8Array} key @param {KeyUsage[]} usages */
+function importHmacKey(key, usages) {
+  return subtle().importKey('raw', key, { name: 'HMAC', hash: 'SHA-256' }, false, usages);
+}
+
+/**
+ * HMAC-SHA256.
+ * @param {Uint8Array} key
+ * @param {Uint8Array} data
+ * @returns {Promise<Uint8Array>} 32 bytes
+ */
+export async function hmacSha256(key, data) {
+  const cryptoKey = await importHmacKey(key, ['sign']);
+  return new Uint8Array(await subtle().sign('HMAC', cryptoKey, data));
+}
+
+/**
+ * Check an HMAC-SHA256 tag. The comparison is WebCrypto's, which is constant
+ * time; never compare tags with `===`.
+ * @param {Uint8Array} key
+ * @param {Uint8Array} tag
+ * @param {Uint8Array} data
+ * @returns {Promise<boolean>}
+ */
+export async function hmacSha256Verify(key, tag, data) {
+  const cryptoKey = await importHmacKey(key, ['verify']);
+  return subtle().verify('HMAC', cryptoKey, tag, data);
+}
+
+/**
+ * HKDF-SHA256, the expand step only (RFC 5869 section 2.3).
+ *
+ * {@link hkdf} runs extract and then expand, which is what WebCrypto offers and
+ * what a vault uses. Some formats skip the extract step and expand a key they
+ * already consider uniform; WebCrypto has no call for that, so it is built here
+ * from HMAC, which is all the expand step is.
+ *
+ * @param {Uint8Array} prk a pseudorandom key, at least 32 bytes
+ * @param {string|Uint8Array} info
+ * @param {number} lengthBytes at most 255 * 32
+ * @returns {Promise<Uint8Array>}
+ */
+export async function hkdfExpand(prk, info, lengthBytes = KEY_BYTES) {
+  if (!(prk instanceof Uint8Array) || prk.length < 32) {
+    throw new Error('HKDF-Expand needs a pseudorandom key of at least 32 bytes');
+  }
+  if (!Number.isInteger(lengthBytes) || lengthBytes < 1 || lengthBytes > 255 * 32) {
+    throw new Error('HKDF-Expand output length is out of range');
+  }
+  const infoBytes = info instanceof Uint8Array ? info : utf8Encode(info);
+  const cryptoKey = await importHmacKey(prk, ['sign']);
+  const out = new Uint8Array(lengthBytes);
+  let previous = new Uint8Array(0);
+  let written = 0;
+  for (let counter = 1; written < lengthBytes; counter++) {
+    const block = new Uint8Array(previous.length + infoBytes.length + 1);
+    block.set(previous, 0);
+    block.set(infoBytes, previous.length);
+    block[block.length - 1] = counter;
+    previous = new Uint8Array(await subtle().sign('HMAC', cryptoKey, block));
+    out.set(previous.subarray(0, Math.min(previous.length, lengthBytes - written)), written);
+    written += previous.length;
+  }
+  return out;
+}
+
+/**
+ * AES-256-CBC decrypt, PKCS#7 padding.
+ *
+ * CBC is not authenticated: a caller MUST verify a MAC over the IV and
+ * ciphertext before calling this, or it is a padding oracle. Decrypt only.
+ * A vault never writes CBC, so there is no encrypt to match.
+ *
+ * @param {Uint8Array} key 32 bytes
+ * @param {Uint8Array} iv 16 bytes
+ * @param {Uint8Array} ciphertext
+ * @returns {Promise<Uint8Array>}
+ */
+export async function aesCbcDecrypt(key, iv, ciphertext) {
+  if (key.length !== KEY_BYTES) throw new Error(`AES key must be ${KEY_BYTES} bytes`);
+  if (iv.length !== 16) throw new Error('AES-CBC IV must be 16 bytes');
+  const cryptoKey = await subtle().importKey('raw', key, { name: 'AES-CBC' }, false, ['decrypt']);
+  return new Uint8Array(await subtle().decrypt({ name: 'AES-CBC', iv }, cryptoKey, ciphertext));
+}

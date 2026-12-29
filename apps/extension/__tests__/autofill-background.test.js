@@ -6,15 +6,16 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const { mockBrowser, state } = vi.hoisted(() => {
-  const state = { items: [], locked: false, topUrl: 'https://shop.example.com/checkout', sent: [] };
+  const state = { items: [], locked: false, exists: true, offerShown: true, topUrl: 'https://shop.example.com/checkout', sent: [] };
   const mockBrowser = {
-    runtime: { id: 'ext-id' },
+    runtime: { id: 'ext-id', getURL: (path = '') => `chrome-extension://ext-id/${path}` },
     storage: { local: { get: vi.fn(async () => ({})), set: vi.fn(async () => {}) } },
     tabs: {
       query: vi.fn(async () => [{ id: 7 }]),
       sendMessage: vi.fn(async (tabId, message, opts) => {
         state.sent.push({ tabId, message, opts });
         if (message.type === 'AUTOFILL_TOP_URL') return { url: state.topUrl };
+        if (message.type === 'AUTOFILL_OFFER') return { shown: state.offerShown };
         return { success: true, filled: 2 };
       }),
     },
@@ -26,6 +27,7 @@ const { mockBrowser, state } = vi.hoisted(() => {
 
 vi.mock('webextension-polyfill', () => ({ default: mockBrowser }));
 vi.mock('../src/background/vault-session.js', () => ({
+  vaultExists: vi.fn(async () => state.exists),
   getUnlockedItems: vi.fn(async () =>
     state.locked ? { success: false, locked: true, error: 'Vault is locked' } : { success: true, items: state.items }
   ),
@@ -47,6 +49,8 @@ const ask = (type, payload, sender) => handleAutofillMessage({ type, payload }, 
 beforeEach(() => {
   state.items = [gh, visa];
   state.locked = false;
+  state.exists = true;
+  state.offerShown = true;
   state.topUrl = 'https://shop.example.com/checkout';
   state.sent = [];
 });
@@ -146,5 +150,45 @@ describe('starting a fill', () => {
 
   it('ignores messages that are not autofill', () => {
     expect(handleAutofillMessage({ type: 'VAULT_LIST' }, {})).toBeUndefined();
+  });
+});
+
+describe('a browser with no vault', () => {
+  it('is not told its vault is locked: there is nothing to unlock', async () => {
+    state.locked = true;
+    state.exists = false;
+    const res = await ask('AUTOFILL_QUERY', { kind: 'login' }, frame('https://github.com/login'));
+    expect(res).toEqual({ success: true, kind: 'login', items: [] });
+  });
+
+  it('is told so when there is a vault and it is locked', async () => {
+    state.locked = true;
+    const res = await ask('AUTOFILL_QUERY', { kind: 'login' }, frame('https://github.com/login'));
+    expect(res).toMatchObject({ success: false, locked: true });
+  });
+});
+
+describe('offering a card on behalf of a small payment frame', () => {
+  const stripe = () => frame('https://js.stripe.com/v3/number.html', 4);
+
+  it('relays display text to the top frame, and reports whether it was taken up', async () => {
+    expect(await ask('AUTOFILL_OFFER_IN_TOP', undefined, stripe())).toEqual({ success: true, shown: true });
+    const offer = state.sent.find((s) => s.message.type === 'AUTOFILL_OFFER');
+    expect(offer.opts).toEqual({ frameId: 0 });
+    expect(offer.message.items).toEqual([{ id: 'visa', type: 'card', name: 'Visa', subtitle: 'Visa •••• 4242' }]);
+    expect(JSON.stringify(offer)).not.toContain('4242424242424242');
+
+    // The top frame may decline: a save question is showing, or it was closed.
+    state.offerShown = false;
+    expect(await ask('AUTOFILL_OFFER_IN_TOP', undefined, stripe())).toEqual({ success: true, shown: false });
+  });
+
+  it('is not relayed for the top frame, an unrelated frame, or an account with no vault', async () => {
+    expect((await ask('AUTOFILL_OFFER_IN_TOP', undefined, frame('https://shop.example.com/checkout'))).success).toBe(false);
+    expect((await ask('AUTOFILL_OFFER_IN_TOP', undefined, frame('https://ads.example.net/x', 3))).success).toBe(false);
+    state.locked = true;
+    state.exists = false;
+    expect(await ask('AUTOFILL_OFFER_IN_TOP', undefined, stripe())).toEqual({ success: true, shown: false });
+    expect(state.sent.filter((s) => s.message.type === 'AUTOFILL_OFFER')).toHaveLength(0);
   });
 });

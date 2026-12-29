@@ -29,6 +29,19 @@ const CARD_PATTERNS = [
 
 const USERNAME_HINT = /user(name)?|e-?mail|login|account|\bid\b|identifier|phone|mobile/i;
 const SKIP_HINT = /search|captcha|coupon|promo|otp|one.?time|2fa|totp|verification.?code|zip|postal/i;
+/**
+ * One-time codes that sit in a password-type input. They are not passwords:
+ * a saved password must not be typed into one, and one must not be offered
+ * for saving as if it were the account's password.
+ */
+const OTP_HINT = /\b(otp|totp|2fa|mfa)|one.?time|verification.?code|auth(entication|enticator)?.?code/i;
+/**
+ * Names a site gives the hidden or read-only field that carries the username
+ * onto the password step of a two-step sign-in. Deliberately a short list of
+ * whole names: "user_id" and "account_id" are database keys, not usernames.
+ */
+const CARRIED_USERNAME_NAME =
+  /^(user(name)?|login|log|e-?mail|identifier|hiddenemail|loginfmt|session_key|user_login|login_email|userid)$/i;
 
 /**
  * Whether a person could actually see and type into this field. Hidden
@@ -115,14 +128,17 @@ export function classifyField(el) {
     if (token === 'cc-type') return 'ccType';
   }
 
+  if (tokens.includes('one-time-code')) return null;
+
   const type = (el.getAttribute('type') || '').toLowerCase();
   const hints = fieldHints(el);
   // Some checkouts mask the CVV with a password input; it is still a card field.
   if (el.tagName === 'INPUT' && type === 'password') {
-    return CARD_PATTERNS[0][1].test(hints) ? 'ccCsc' : 'password';
+    if (CARD_PATTERNS[0][1].test(hints)) return 'ccCsc';
+    if (tokens.includes('current-password') || tokens.includes('new-password')) return 'password';
+    return OTP_HINT.test(hints) ? null : 'password';
   }
   if (tokens.includes('current-password') || tokens.includes('new-password')) return 'password';
-  if (tokens.includes('one-time-code')) return null;
 
   for (const [kind, pattern] of CARD_PATTERNS) {
     if (pattern.test(hints)) {
@@ -363,4 +379,174 @@ export function fillCard(fields, card) {
     else put(fields.ccType, card.brand);
   }
   return filled;
+}
+
+/* ---------------------------------------------------------------- capturing
+   The reverse of filling: reading what a person typed, at the moment they
+   submit it, so it can be offered for saving. Nothing here sends anything; the
+   content script hands the result to the background, which decides whether to
+   ask, and the page never gets it back. */
+
+/** Longest values worth offering to save. Anything longer is not typed by hand. */
+const MAX_USERNAME_LENGTH = 256;
+const MAX_PASSWORD_LENGTH = 1024;
+
+function hasValue(el) {
+  return typeof el.value === 'string' && el.value.trim() !== '';
+}
+
+/**
+ * Whether a hidden field's value could be a username. A hidden field named
+ * "login" is as often a flag ("1", "true") as it is the account name.
+ */
+function looksLikeUsername(value) {
+  const text = String(value || '').trim();
+  return text.length >= 3 && !/^(true|false|yes|no|on|off|null|undefined)$/i.test(text);
+}
+
+function isUsernameToken(el) {
+  const tokens = autocompleteTokens(el);
+  return tokens.includes('username') || tokens.includes('email');
+}
+
+/**
+ * What was typed into a sign-in, sign-up or change-password form.
+ *
+ * `kind` says which it was: `login` (one password), `signup` (a new password,
+ * usually typed twice), `change` (a current password and a new one), or
+ * `identifier` (the username step of a two-step sign-in, with no password
+ * yet). For `signup` and `change`, `password` is the NEW password.
+ *
+ * Returns null when the form is ambiguous rather than guessing: two different
+ * passwords with nothing saying which is new could be a mistyped confirmation,
+ * and offering to save the wrong one is worse than not offering.
+ *
+ * @param {Element|Document} scope a form, or the document on a form-less page
+ * @param {{ isVisible?: (el: Element) => boolean, wasPassword?: (el: Element) => boolean }} [opts]
+ *   `wasPassword` reports a field that was a password input before a "show
+ *   password" toggle turned it into a text input.
+ * @returns {{ username: string, password: string, kind: 'login'|'signup'|'change'|'identifier' }|null}
+ */
+export function captureLogin(scope, opts = {}) {
+  const visible = opts.isVisible || isVisible;
+  const wasPassword = opts.wasPassword || (() => false);
+  if (!scope?.querySelectorAll) return null;
+
+  const all = Array.from(scope.querySelectorAll('input'));
+  const kindOf = new Map(all.map((el) => [el, classifyField(el)]));
+  const isPassword = (el) =>
+    kindOf.get(el) === 'password' ||
+    (wasPassword(el) && isTextLike(el) && !CARD_KINDS.includes(kindOf.get(el)));
+
+  const passwords = all.filter((el) => isPassword(el) && visible(el) && el.value !== '');
+
+  if (passwords.length === 0) {
+    // The username step of a two-step sign-in: remembered so the password
+    // step, on the next page, can be saved with a username.
+    const user = all.find((el) => visible(el) && hasValue(el) && kindOf.get(el) === 'username');
+    if (!user || !findLoginFields(user, opts)) return null;
+    const username = user.value.trim();
+    if (username.length > MAX_USERNAME_LENGTH) return null;
+    return { username, password: '', kind: 'identifier' };
+  }
+  if (passwords.length > 3) return null;
+
+  const isNew = (el) => autocompleteTokens(el).includes('new-password');
+  const isCurrent = (el) => autocompleteTokens(el).includes('current-password');
+  const values = passwords.map((el) => el.value);
+  const repeated = values.find((value, i) => values.indexOf(value) !== i);
+
+  let password;
+  let kind;
+  if (passwords.length === 1) {
+    password = values[0];
+    kind = isNew(passwords[0]) ? 'signup' : 'login';
+  } else if (passwords.length === 2) {
+    if (repeated !== undefined) {
+      password = repeated;
+      kind = 'signup';
+    } else {
+      // Two different passwords are "current, then new" only when the form
+      // says so: the first marked current, or the second (and only the second)
+      // marked new. A sign-up whose confirmation was mistyped also has two
+      // different values, with the first one marked new, and neither of those
+      // is a password worth offering to save.
+      const firstIsCurrent = isCurrent(passwords[0]) && !isCurrent(passwords[1]);
+      const onlySecondIsNew = isNew(passwords[1]) && !isNew(passwords[0]);
+      if (!firstIsCurrent && !onlySecondIsNew) return null;
+      password = values[1];
+      kind = 'change';
+    }
+  } else {
+    // Current, new, confirm, in that order. The new password is the pair at
+    // the end; a mismatch there means the form will not go through. (A pair at
+    // the start is the current password retyped as the new one, not a new one.)
+    if (values[1] !== values[2]) return null;
+    password = values[1];
+    kind = 'change';
+  }
+  if (!password || password.length > MAX_PASSWORD_LENGTH) return null;
+
+  const before = all.slice(0, all.indexOf(passwords[0])).reverse();
+  const typed = (el) => visible(el) && hasValue(el) && isTextLike(el) && !isPassword(el);
+  const user =
+    before.find((el) => typed(el) && isUsernameToken(el)) ||
+    before.find((el) => typed(el) && (el.getAttribute('type') || '').toLowerCase() === 'email') ||
+    before.find((el) => typed(el) && kindOf.get(el) === 'username') ||
+    // On a change-password form a stray text field is not a username.
+    (kind === 'change'
+      ? null
+      : before.find((el) => typed(el) && kindOf.get(el) === null && !SKIP_HINT.test(fieldHints(el)))) ||
+    // The password step of a two-step sign-in carries the username along in a
+    // hidden or read-only field.
+    all.find(
+      (el) =>
+        hasValue(el) &&
+        !isPassword(el) &&
+        !visible(el) &&
+        looksLikeUsername(el.value) &&
+        (isUsernameToken(el) ||
+          (el.getAttribute('type') || '').toLowerCase() === 'email' ||
+          CARRIED_USERNAME_NAME.test(el.name || '') ||
+          CARRIED_USERNAME_NAME.test(el.id || ''))
+    ) ||
+    null;
+
+  const username = user ? user.value.trim() : '';
+  return { username: username.length > MAX_USERNAME_LENGTH ? '' : username, password, kind };
+}
+
+/** A select's chosen value, as the number or the label a person would read. */
+function selectedText(el) {
+  const value = String(el.value || '').trim();
+  if (/^\d{1,4}$/.test(value)) return value;
+  const option = el.selectedOptions?.[0] || el.options?.[el.selectedIndex];
+  return String(option?.textContent || value).trim();
+}
+
+/**
+ * The card details typed into this document, as raw strings keyed by field
+ * kind (`ccNumber`, `ccExp`, `ccExpMonth`, `ccExpYear`, `ccCsc`, `ccName`).
+ *
+ * Raw on purpose. A split checkout puts each part in its own frame, so no
+ * frame sees a whole card; each reports the parts it holds and the background
+ * puts them together, parses them and checks them.
+ *
+ * @param {Element|Document} scope
+ * @param {{ isVisible?: (el: Element) => boolean }} [opts]
+ * @returns {Object<string, string>|null}
+ */
+export function captureCard(scope, opts = {}) {
+  const visible = opts.isVisible || isVisible;
+  if (!scope?.querySelectorAll) return null;
+  const parts = {};
+  for (const el of scope.querySelectorAll('input, select')) {
+    const kind = classifyField(el);
+    if (!CARD_KINDS.includes(kind) || kind === 'ccType' || parts[kind]) continue;
+    if (!visible(el)) continue;
+    const value = el.tagName === 'SELECT' ? selectedText(el) : String(el.value || '').trim();
+    if (!value || value.length > 64) continue;
+    parts[kind] = value;
+  }
+  return Object.keys(parts).length ? parts : null;
 }
