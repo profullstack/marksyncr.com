@@ -101,6 +101,11 @@ export function describeImport(parsed) {
   if (summary?.customFields) {
     notes.push(`${count(summary.customFields, ['custom field is', 'custom fields are'])} kept.`);
   }
+  if (summary?.reprompt) {
+    notes.push(
+      `${count(summary.reprompt, ['item was', 'items were'])} set to ask for your master password again before being shown. MarkSyncr does not do that yet: once the vault is unlocked, they open like any other.`
+    );
+  }
   if (summary?.totp) {
     notes.push(`${count(summary.totp, ['authenticator key is', 'authenticator keys are'])} kept.`);
   }
@@ -341,6 +346,9 @@ export function VaultImport() {
         // leaving a progress bar frozen at whatever it last showed.
         clearInterval(pollRef.current);
         setBusy(false);
+        // The bar would otherwise sit beside the error, still claiming the
+        // import "continues in the background".
+        setJob(null);
         setMessage({
           type: 'error',
           text: 'The import was interrupted. Import the same file again to carry on — items already stored are recognised and skipped.',
@@ -365,7 +373,12 @@ export function VaultImport() {
     setBusy(true);
     setMessage(null);
 
-    const res = await sendMessage({ type: 'VAULT_IMPORT', payload: { items: parsed.items } });
+    // A rejected message (the extension was reloaded under this page, say) must
+    // not leave every control disabled with nothing said.
+    const res = await sendMessage({
+      type: 'VAULT_IMPORT',
+      payload: { items: parsed.items },
+    }).catch((err) => ({ success: false, error: err?.message }));
 
     if (!res?.success) {
       setBusy(false);
@@ -403,9 +416,12 @@ export function VaultImport() {
   };
 
   const isBitwardenProtected = kind === 'bitwarden-protected';
+  // Asked for only while the file is still closed: not once it is open, and
+  // not again after the import, when what was read has been let go of.
+  const unopened = !parsed && !done;
   const needsSecret =
-    !parsed && (isBitwardenProtected || (kind === 'opencreds' && header?.protected));
-  const needsAck = !parsed && kind === 'opencreds' && header && !header.protected;
+    unopened && (isBitwardenProtected || (kind === 'opencreds' && header?.protected));
+  const needsAck = unopened && kind === 'opencreds' && header && !header.protected;
   const canOpen = Boolean(text) && !opening && (needsSecret ? secret.length > 0 : acknowledged);
   const preview = parsed ? describeImport(parsed) : null;
   const locked = vault && !vault.unlocked;
@@ -466,14 +482,14 @@ export function VaultImport() {
         className="block w-full text-sm text-slate-600 file:mr-3 file:rounded-lg file:border file:border-slate-300 file:bg-white file:px-4 file:py-2 file:text-sm file:font-medium file:text-slate-700 hover:file:bg-slate-50"
       />
 
-      {file && isBitwardenProtected && !parsed && (
+      {file && isBitwardenProtected && unopened && (
         <p className="text-sm text-slate-600">
           <span className="font-medium">{file.name}</span> is a password-protected Bitwarden export.
           It is opened here, in this page; neither the file nor its password is sent anywhere.
         </p>
       )}
 
-      {file && header && !parsed && (
+      {file && header && unopened && (
         <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 text-sm text-slate-700">
           <p>
             <span className="font-medium">{file.name}</span> — OpenCreds {header.opencreds},{' '}

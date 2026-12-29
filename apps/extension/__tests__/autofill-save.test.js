@@ -214,6 +214,8 @@ describe('a login the vault already knows', () => {
       title: 'Update this saved login in MarkSyncr?',
     });
     expect(prompt.choices).toEqual([{ id: 'a', label: 'Example (ann)' }]);
+    // It names the saved item it would change, not just the username.
+    expect(prompt.detail).toBe('Example (ann) · example.com');
 
     const done = await answer({ id: prompt.id, action: 'save', targetId: 'a' });
     expect(done.message).toBe('Login updated in MarkSyncr');
@@ -303,19 +305,19 @@ describe('a password with no username to go by', () => {
     expect(state.saved[0].login).toMatchObject({ username: '', password: 'changed' });
   });
 
-  it('never overwrites a saved password on a guess', async () => {
+  it('never overwrites a saved password on a guess: with no choice made, it asks', async () => {
     await submit({ username: '', password: 'changed', kind: 'change' });
     const { prompt } = await pending();
     // No choice, and a choice that is not one of the candidates.
-    await answer({ id: prompt.id, action: 'save' });
-    expect(state.saved[0].id).not.toBe('a');
-    expect(state.saved[0].id).not.toBe('b');
-
-    await submit({ username: '', password: 'changed-again', kind: 'change' });
-    const second = (await pending()).prompt;
-    await answer({ id: second.id, action: 'save', targetId: 'not-a-candidate' });
-    expect(state.saved[1].id).not.toBe('a');
-    expect(state.saved[1].id).not.toBe('b');
+    for (const targetId of [undefined, 'not-a-candidate']) {
+      const res = await answer({ id: prompt.id, action: 'save', targetId });
+      expect(res).toMatchObject({ success: false, choose: true });
+      expect(res.prompt.choices.map((c) => c.id)).toEqual(['a', 'b', save.NEW_ITEM]);
+    }
+    expect(state.saved).toEqual([]);
+    // The question is still there, and a real choice goes through.
+    await answer({ id: prompt.id, action: 'save', targetId: 'a' });
+    expect(state.saved[0]).toMatchObject({ id: 'a', login: { password: 'changed' } });
   });
 
   it('is not asked about when it is a password one of them already has', async () => {
@@ -618,9 +620,13 @@ describe('housekeeping', () => {
   it('withdraws the question when the same form is resubmitted with the saved password', async () => {
     state.items = [login('a', 'https://example.com', 'ann', 'right')];
     await submit({ username: 'ann', password: 'typo', kind: 'login' });
-    expect((await pending()).prompt.mode).toBe('update');
+    const asked = (await pending()).prompt;
+    expect(asked.mode).toBe('update');
     await submit({ username: 'ann', password: 'right', kind: 'login' });
     expect((await pending()).prompt).toBeNull();
+    // And takes it off the page, which did not navigate.
+    const cleared = state.sent.filter((s) => s.message.type === 'AUTOFILL_PROMPT_CLEAR');
+    expect(cleared.map((s) => [s.message.id, s.opts])).toEqual([[asked.id, { frameId: 0 }]]);
   });
 
   it('retries once when another device changed the item first', async () => {
@@ -869,5 +875,239 @@ describe('a card used at a checkout', () => {
     expect((await answer({ id: prompt.id, action: 'save' }, frame(TOP))).message).toBe(
       'Card saved to MarkSyncr'
     );
+  });
+});
+
+/* Each of these is a case a review of this module turned up. */
+
+const withRule = (id, uri, match, username, password, extra = {}) => ({
+  ...login(id, uri, username, password, extra),
+  login: { username, password, totp: '', uris: [{ uri, match }] },
+});
+
+describe('a login whose rule keeps it off this page', () => {
+  it('is not offered again as new when it is set never to fill', async () => {
+    state.items = [withRule('a', 'https://example.com', 'never', 'ann', 'pw')];
+    expect((await submit({ username: 'ann', password: 'pw', kind: 'login' })).prompted).toBe(false);
+  });
+
+  it('is not offered again as new when it is pinned to another address', async () => {
+    state.items = [withRule('a', 'https://example.com/login', 'exact', 'ann', 'pw')];
+    const res = await submit(
+      { username: 'ann', password: 'pw', kind: 'login' },
+      frame('https://example.com/login?next=/home')
+    );
+    expect(res.prompted).toBe(false);
+  });
+
+  it('is updated in place, rule untouched, when its password changes', async () => {
+    state.items = [withRule('a', 'https://example.com/login', 'exact', 'ann', 'old')];
+    await submit(
+      { username: 'ann', password: 'new', kind: 'login' },
+      frame('https://example.com/login?next=/home')
+    );
+    const { prompt } = await pending();
+    expect(prompt.mode).toBe('update');
+    await answer({ id: prompt.id, action: 'save', targetId: 'a' });
+    expect(state.saved).toHaveLength(1);
+    expect(state.saved[0]).toMatchObject({
+      id: 'a',
+      login: { password: 'new', uris: [{ uri: 'https://example.com/login', match: 'exact' }] },
+    });
+  });
+
+  it('gives way to a login that does fill here', () => {
+    const fills = login('fills', 'https://example.com', 'ann', 'p1');
+    const never = withRule('never', 'https://example.com', 'never', 'ann', 'p2');
+    expect(
+      save.evaluateLogin([never, fills], 'https://example.com/login', {
+        username: 'ann',
+        password: 'new',
+      })
+    ).toEqual({ action: 'update', targetIds: ['fills'], allowNew: false });
+  });
+});
+
+describe('a question asked while the vault was locked', () => {
+  it('asks which login when unlocking reveals more than one it could be', async () => {
+    // Two saved logins share the username. Asked while locked, the bar could
+    // only say "Save this login?"; pressing Save must not pick one of them.
+    state.locked = true;
+    state.items = [
+      login('work', 'https://example.com', 'ann', 'old-work', { name: 'Work' }),
+      login('home', 'https://example.com', 'ann', 'old-home', { name: 'Home' }),
+    ];
+    await submit({ username: 'ann', password: 'new', kind: 'login' });
+    const { prompt } = await pending();
+    expect(prompt).toMatchObject({ mode: 'save', locked: true, choices: [] });
+
+    state.locked = false;
+    const res = await answer({ id: prompt.id, action: 'save' });
+    expect(res).toMatchObject({ success: false, choose: true });
+    expect(res.prompt).toMatchObject({
+      id: prompt.id,
+      mode: 'update',
+      locked: false,
+      primary: 'Update',
+    });
+    expect(res.prompt.choices).toEqual([
+      { id: 'work', label: 'Work (ann)' },
+      { id: 'home', label: 'Home (ann)' },
+    ]);
+    expect(state.saved).toEqual([]);
+    // The page that loads next gets the corrected question too.
+    expect((await pending()).prompt.choices).toHaveLength(2);
+
+    await answer({ id: prompt.id, action: 'save', targetId: 'home' });
+    expect(state.saved).toHaveLength(1);
+    expect(state.saved[0]).toMatchObject({ id: 'home', login: { password: 'new' } });
+  });
+});
+
+describe('pending questions and what they hold', () => {
+  it('keeps a question about another account when a saved one signs in', async () => {
+    state.items = [login('a', 'https://example.com', 'ann', 'right')];
+    await submit({ username: 'second-account', password: 'pw', kind: 'signup' });
+    const asked = (await pending()).prompt;
+    await submit({ username: 'ann', password: 'right', kind: 'login' });
+    expect((await pending()).prompt?.id).toBe(asked.id);
+  });
+
+  it('does not attach a remembered address to a change-password form', async () => {
+    // A one-field email form (an invite, a newsletter) is not step one of
+    // changing a password.
+    state.items = [login('a', 'https://example.com', 'ann', 'old')];
+    await submit({ username: 'friend@other.test', password: '', kind: 'identifier' });
+    await submit({ username: '', password: 'new', kind: 'change' });
+    const { prompt } = await pending();
+    expect(prompt.detail).not.toContain('friend@other.test');
+    expect(prompt.mode).toBe('update');
+  });
+
+  it('forgets everything when asked to, as locking by hand does', async () => {
+    await submit({ username: 'ann', password: 'pw', kind: 'login' });
+    await submit(
+      { username: 'bob', password: 'pw', kind: 'login' },
+      frame('https://other.example/login', 0, 8)
+    );
+    await save.forgetAllPending();
+    expect(state.session).toEqual({});
+    expect((await pending()).prompt).toBeNull();
+  });
+
+  it('drops an expired prompt from storage when the purge runs, not only at the next write', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
+    await submit({ username: 'ann', password: 'still-here-secret', kind: 'login' });
+    expect(JSON.stringify(state.session)).toContain('still-here-secret');
+    vi.setSystemTime(new Date('2026-01-01T00:06:00Z'));
+    await save.purgeExpired();
+    expect(state.session).toEqual({});
+    expect(save.isAutofillPurgeAlarm('marksyncr-autofill-purge')).toBe(true);
+    expect(save.isAutofillPurgeAlarm('something-else')).toBe(false);
+  });
+});
+
+describe('a card, across pages and partial submits', () => {
+  const TOP = 'https://shop.example.com/checkout';
+  const card = (parts, sender = frame(TOP), submitted = false) =>
+    route('AUTOFILL_CAPTURE_CARD', { parts, submitted }, sender);
+  const submitted = async (sender = frame(TOP)) => {
+    await route('AUTOFILL_SUBMITTED', undefined, sender);
+    await settle();
+  };
+  const whole = {
+    ccNumber: '4242 4242 4242 4242',
+    ccExp: '04 / 30',
+    ccCsc: '123',
+    ccName: 'Ada Lovelace',
+  };
+
+  it('does not mix a card left half-used on one page into the next page or site', async () => {
+    // Typed on one shop, never paid with.
+    await card({
+      ccNumber: '4242 4242 4242 4242',
+      ccExpMonth: '04',
+      ccExpYear: '2030',
+      ccCsc: '123',
+    });
+    // Same tab, another site: a different card, with a combined expiry.
+    state.topUrl = 'https://other.example/pay';
+    const there = frame('https://other.example/pay');
+    expect((await pending(there)).watchSubmit).toBe(false);
+    await card({ ccNumber: '5555 5555 5555 4444', ccExp: '09/28' }, there, true);
+    await settle();
+    const { prompt } = await pending(there);
+    expect(prompt.detail).toBe('Mastercard •••• 4444 · expires 09/2028');
+    await answer({ id: prompt.id, action: 'save' }, there);
+    expect(state.saved[0].card).toMatchObject({
+      number: '5555555555554444',
+      expMonth: '09',
+      expYear: '2028',
+      code: '',
+    });
+  });
+
+  it('does not ask about a stale card when something is submitted on a later page', async () => {
+    await card(whole);
+    const later = frame('https://shop.example.com/account');
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.now() + 3 * 60 * 1000);
+    expect(await pending(later)).toMatchObject({ prompt: null, watchSubmit: false });
+    await submitted(later);
+    expect((await pending(later)).prompt).toBeNull();
+    expect(state.session).toEqual({});
+  });
+
+  it('does not treat a "Continue" pressed before the card was whole as the payment', async () => {
+    await card({ ccNumber: '4242 4242 4242 4242' });
+    await submitted();
+    // The rest is typed a while later, and nothing has been paid.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.now() + 5000);
+    await card({ ccExp: '04/30' });
+    vi.useRealTimers();
+    await settle();
+    expect((await pending(frame(TOP))).prompt).toBeNull();
+    // Paying is still noticed.
+    await submitted();
+    expect((await pending(frame(TOP))).prompt.kind).toBe('card');
+  });
+
+  it('counts a part that arrives just after the submit as typed before it', async () => {
+    await card(
+      { ccNumber: '4242 4242 4242 4242' },
+      frame('https://js.stripe.com/v3/number.html', 4)
+    );
+    await submitted();
+    await card({ ccExp: '04/30' }, frame('https://js.stripe.com/v3/expiry.html', 5));
+    await settle();
+    expect((await pending(frame(TOP))).prompt.detail).toBe('Visa •••• 4242 · expires 04/2030');
+  });
+
+  it('ignores a submit reported by a frame a card would not be read from', async () => {
+    await card(whole);
+    expect(
+      await route('AUTOFILL_SUBMITTED', undefined, frame('https://ads.example.net/frame', 3))
+    ).toEqual({ success: true, prompted: false });
+    await settle();
+    expect((await pending(frame(TOP))).prompt).toBeNull();
+  });
+
+  it('asks about the login and the card when a checkout submits both', async () => {
+    await submit({ username: 'ann', password: 'new-account', kind: 'signup' }, frame(TOP));
+    await card(whole, frame(TOP), true);
+    await settle();
+    const first = (await pending(frame(TOP))).prompt;
+    expect(first.kind).toBe('login');
+
+    const done = await answer({ id: first.id, action: 'save' }, frame(TOP));
+    expect(done.success).toBe(true);
+    // The card was waiting behind it, and is handed over with the answer.
+    expect(done.next).toMatchObject({ kind: 'card', detail: 'Visa •••• 4242 · expires 04/2030' });
+    expect(JSON.stringify(done)).not.toContain('42424242');
+    await answer({ id: done.next.id, action: 'save' }, frame(TOP));
+    expect(state.saved.map((item) => item.type)).toEqual(['login', 'card']);
+    expect((await pending(frame(TOP))).prompt).toBeNull();
   });
 });

@@ -222,6 +222,25 @@ try {
     );
     const status = await until(() => tell({ type: 'VAULT_STATUS' }), { what: 'the background' });
     check('background answers, no vault yet', status.success && status.exists === false);
+
+    // Someone who only syncs bookmarks has no vault. A sign-in page must look
+    // exactly as it does without the extension: no button, no "locked" menu,
+    // no question after signing in.
+    const bare = await Page.open(cdp, 'https://shop.example.test/login');
+    await bare.click('#user');
+    await sleep(900);
+    const untouched = await bare.ui();
+    check(
+      'with no vault, a sign-in field gets no button and no menu',
+      !untouched.menu && !untouched.button
+    );
+    await bare.type('nobody@example.com');
+    await bare.fill('#pass', 'no-vault-password');
+    const gone = bare.loaded();
+    await bare.click('#go');
+    await gone;
+    check('and signing in asks nothing', await noBar(bare, 2200));
+    await bare.close();
     const made = await tell({ type: 'VAULT_SETUP', payload: { password: MASTER } });
     check('vault created and unlocked', made.success && made.unlocked);
     check(
@@ -1031,6 +1050,191 @@ try {
         { what: 'the switch back' }
       );
       await settings.close();
+    }
+  );
+
+  await scenario('A form filled and submitted by the page itself asks nothing', async () => {
+    const page = await Page.open(cdp, 'https://scripted.example.test/login');
+    await page.eval(`(() => {
+      const user = document.getElementById('user');
+      const pass = document.getElementById('pass');
+      user.focus();
+      user.value = 'planted@example.com';
+      user.dispatchEvent(new Event('input', { bubbles: true }));
+      pass.focus();
+      pass.value = 'planted-password';
+      pass.dispatchEvent(new Event('input', { bubbles: true }));
+      document.querySelector('form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      document.getElementById('go').dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    })()`);
+    check('nothing nobody typed is offered for saving', await noBar(page, 2500));
+    await page.close();
+  });
+
+  await scenario(
+    'A mistyped password that is then typed right takes the question back',
+    async () => {
+      const page = await Page.open(cdp, 'https://retry.example.test/spa');
+      await page.fill('#user', 'ivy');
+      await page.fill('#pass', 'right-password');
+      await page.click('#go');
+      await act(page, 'Save');
+      await until(async () => !(await page.ui()).bar, {
+        what: 'the first save to finish',
+        timeout: 10000,
+      });
+
+      await page.goto('https://retry.example.test/spa');
+      await page.click('#user');
+      await sleep(300);
+      await page.press('Escape');
+      await page.type('ivy');
+      await page.fill('#pass', 'wrong-password');
+      await page.click('#go');
+      const asked = await barOf(page);
+      check(
+        'a different password asks to update',
+        asked.title === 'Update this saved login in MarkSyncr?',
+        asked.title
+      );
+      check('naming the saved item it would change', asked.detail.includes('(ivy)'), asked.detail);
+
+      await page.eval('document.querySelector("#pass").select()');
+      await page.type('right-password');
+      await page.click('#go');
+      check(
+        'typing the saved password takes the question off the page',
+        await until(async () => !(await page.ui()).bar, { what: 'the bar to be withdrawn' })
+      );
+      const saved = (await vaultItems()).filter((item) => item.login?.username === 'ivy');
+      check(
+        'and nothing was changed',
+        saved.length === 1 &&
+          saved[0].login.password === 'right-password' &&
+          saved[0].history.length === 0
+      );
+      await page.close();
+    }
+  );
+
+  await scenario('One form that makes an account and takes a card asks about both', async () => {
+    const page = await Page.open(cdp, 'https://club.example.test/join-and-pay');
+    await page.fill('#email', 'jo@example.com');
+    await page.fill('#newpass', 'club-password');
+    await page.fill('#num', '6011 1111 1111 1117');
+    await page.fill('#exp', '07 / 29');
+    await page.fill('#cvc', '321');
+    const landed = page.loaded();
+    await page.click('#go');
+    await landed;
+
+    const first = await barOf(page);
+    check(
+      'first the login',
+      first.title === 'Save this login to MarkSyncr?' &&
+        first.detail === 'jo@example.com · club.example.test',
+      `${first.title} / ${first.detail}`
+    );
+    await act(page, 'Save');
+    const second = await until(
+      async () => {
+        const bar = (await page.ui()).bar;
+        return bar && bar.title === 'Save this card to MarkSyncr?' ? bar : null;
+      },
+      { what: 'the card question to follow', timeout: 10000 }
+    );
+    check(
+      'then the card, which was waiting behind it',
+      second.detail === 'Discover •••• 1117 · expires 07/2029',
+      second.detail
+    );
+    await act(page, 'Save');
+    await until(async () => ((await page.ui()).bar?.status || '') === 'Card saved to MarkSyncr', {
+      what: 'the card save',
+    });
+    const items = await vaultItems();
+    check(
+      'both are in the vault',
+      items.some(
+        (i) => i.login?.username === 'jo@example.com' && i.login.password === 'club-password'
+      ) && items.some((i) => i.card?.number === '6011111111111117' && i.card.code === '321')
+    );
+    await page.close();
+  });
+
+  await scenario(
+    'Unlocking to find two logins it could be asks which, and guesses nothing',
+    async () => {
+      for (const name of ['Twin work', 'Twin home']) {
+        await tell({
+          type: 'VAULT_SAVE_ITEM',
+          payload: {
+            type: 'login',
+            fields: {
+              name,
+              login: {
+                username: 'kai@example.com',
+                password: `old-${name}`,
+                uris: [{ uri: 'https://twins.example.test', match: 'domain' }],
+              },
+            },
+          },
+        });
+      }
+      await tell({ type: 'VAULT_LOCK' });
+      const page = await Page.open(cdp, 'https://twins.example.test/login');
+      await page.click('#user');
+      await sleep(400);
+      await page.press('Escape');
+      await page.type('kai@example.com');
+      await page.fill('#pass', 'new-twin-password');
+      const landed = page.loaded();
+      await page.click('#go');
+      await landed;
+      const locked = await barOf(page);
+      check(
+        'while locked it can only ask to save',
+        locked.title === 'Save this login to MarkSyncr?' && !locked.select,
+        locked.title
+      );
+
+      await tell({ type: 'VAULT_UNLOCK', payload: { password: MASTER } });
+      await act(page, 'Save');
+      const choosing = await until(
+        async () => {
+          const bar = (await page.ui()).bar;
+          return bar?.select ? bar : null;
+        },
+        { what: 'the list of logins' }
+      );
+      check(
+        'pressing Save changes nothing yet',
+        (await vaultItems())
+          .filter((i) => i.login?.username === 'kai@example.com')
+          .every((i) => i.login.password.startsWith('old-'))
+      );
+      check(
+        'it lists both and asks which',
+        choosing.options.map((o) => o.label).join('|') ===
+          'Twin home (kai@example.com)|Twin work (kai@example.com)' &&
+          choosing.status.includes('Choose which'),
+        `${JSON.stringify(choosing.options)} / ${choosing.status}`
+      );
+
+      const work = choosing.options.find((o) => o.label.startsWith('Twin work'));
+      await page.chooseOption(choosing.select.nodeId, work.value);
+      await act(page, 'Update');
+      await until(
+        async () => ((await page.ui()).bar?.status || '') === 'Login updated in MarkSyncr',
+        { what: 'the update' }
+      );
+      const twins = (await vaultItems()).filter((i) => i.login?.username === 'kai@example.com');
+      check(
+        'only the one that was chosen is updated',
+        twins.find((i) => i.name === 'Twin work')?.login.password === 'new-twin-password' &&
+          twins.find((i) => i.name === 'Twin home')?.login.password === 'old-Twin home'
+      );
+      await page.close();
     }
   );
 

@@ -331,7 +331,10 @@ function PasswordHistory({ history }) {
                 {revealed === i ? entry.password : MASK}
               </code>
               <span className="shrink-0 text-[10px] text-slate-400">
-                {new Date(entry.changedAt).toLocaleDateString()}
+                {/* An imported entry may carry no date at all. */}
+                {Number.isNaN(Date.parse(entry.changedAt))
+                  ? ''
+                  : new Date(entry.changedAt).toLocaleDateString()}
               </span>
               <button
                 type="button"

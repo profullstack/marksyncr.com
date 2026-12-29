@@ -248,6 +248,37 @@ describe('captureLogin', async () => {
     expect(captureLogin($('form'), opts)).toBeNull();
   });
 
+  it('does not take a mistyped sign-up confirmation for a change of password', () => {
+    // Only the first field is marked new, and the two differ.
+    document.body.innerHTML = `
+      <form><input id="e" type="email">
+        <input id="a" type="password" autocomplete="new-password"><input id="b" type="password">
+      </form>`;
+    set('#e', 'ann@example.com');
+    set('#a', 'intended');
+    set('#b', 'intendde');
+    expect(captureLogin($('form'), opts)).toBeNull();
+  });
+
+  it('reads current then new when only the second is marked new', () => {
+    document.body.innerHTML = `
+      <form><input id="a" type="password"><input id="b" type="password" autocomplete="new-password"></form>`;
+    set('#a', 'old-one');
+    set('#b', 'new-one');
+    expect(captureLogin($('form'), opts)).toMatchObject({ password: 'new-one', kind: 'change' });
+  });
+
+  it('does not take the current password for the new one when the confirmation is wrong', () => {
+    // Current and new typed the same, confirmation different: the pair is at
+    // the wrong end, and the form will not go through.
+    document.body.innerHTML = `
+      <form><input id="a" type="password"><input id="b" type="password"><input id="c" type="password"></form>`;
+    set('#a', 'same');
+    set('#b', 'same');
+    set('#c', 'other');
+    expect(captureLogin($('form'), opts)).toBeNull();
+  });
+
   it('gives up on three passwords with no matching pair', () => {
     document.body.innerHTML = `
       <form><input id="a" type="password"><input id="b" type="password"><input id="c" type="password"></form>`;
@@ -271,6 +302,14 @@ describe('captureLogin', async () => {
       password: 'pw',
       kind: 'login',
     });
+  });
+
+  it('does not take a flag in a hidden field for a username', () => {
+    document.body.innerHTML = `
+      <form><input type="hidden" name="login" value="1"><input type="hidden" name="user" value="true">
+        <input id="p" type="password"></form>`;
+    set('#p', 'pw');
+    expect(captureLogin($('form'), opts).username).toBe('');
   });
 
   it('does not take a database id or a token for a username', () => {

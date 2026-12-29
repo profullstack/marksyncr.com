@@ -380,19 +380,21 @@ import {
 
   /** Fields that held a password before a "show password" toggle made them text. */
   const everPassword = new WeakSet();
-  /** Whether this document has had a login or a card field used at all. */
-  let sawLogin = false;
-  let sawCard = false;
+  /**
+   * Whether a person has typed into a login or a card field in this document.
+   * Set only by trusted input events, and nothing is reported until one has
+   * happened: a form a script filled and submitted by itself was not typed by
+   * anyone, and is not something to ask about saving.
+   */
+  let typedLogin = false;
+  let typedCard = false;
+  const typedInto = new WeakSet();
 
   /** The login or card context of a field, or null. */
   function contextOf(field) {
     const kind = classifyField(field);
     if (!kind) return null;
-    if (CARD_KINDS.includes(kind)) {
-      sawCard = true;
-      return findCardFields(field) ? 'card' : null;
-    }
-    sawLogin = true;
+    if (CARD_KINDS.includes(kind)) return findCardFields(field) ? 'card' : null;
     if (kind === 'password') everPassword.add(field);
     return findLoginFields(field) ? 'login' : null;
   }
@@ -408,8 +410,9 @@ import {
   async function handleFocus(target) {
     if (!(target instanceof HTMLInputElement || target instanceof HTMLSelectElement)) return;
     if (target === anchor) return;
-    // Noting the field is what later makes its form worth reading on submit,
-    // so it happens whether or not the menu is switched on.
+    // Classifying also notes a password field, so it is still known as one
+    // after a "show password" toggle; that happens whether or not the menu is
+    // switched on.
     const kind = contextOf(target);
     if (!prefs.inlineMenu || Date.now() < suppressUntil) return;
     if (!kind) {
@@ -479,7 +482,7 @@ import {
     (e) => {
       const target = e.composedPath?.()[0] || e.target;
       // A card field was left: report what it holds now.
-      if (sawCard && isField(target)) reportCard(scopeFor(target), false);
+      if (typedCard && isField(target)) reportCard(scopeFor(target), false);
       // Let a click on our own button land before deciding to hide.
       setTimeout(() => {
         const active = document.activeElement;
@@ -511,16 +514,20 @@ import {
     const target = e.composedPath?.()[0] || e.target;
     // Typing means the person is not taking the suggestion.
     if (e.isTrusted && target === anchor) closeMenu();
-    if (target instanceof HTMLInputElement && target.type === 'password' && !everPassword.has(target)) {
-      if (classifyField(target) === 'password') {
+    // The first time a person types into a field, note what kind it is.
+    if (e.isTrusted && isField(target) && !typedInto.has(target)) {
+      typedInto.add(target);
+      const kind = classifyField(target);
+      if (kind === 'password') {
         everPassword.add(target);
-        sawLogin = true;
-      }
+        typedLogin = true;
+      } else if (kind === 'username') typedLogin = true;
+      else if (CARD_KINDS.includes(kind)) typedCard = true;
     }
     // A card field is otherwise reported when it loses focus, and the last one
     // typed loses it to the click that pays. Report it once typing pauses, so
     // it is already in hand by then.
-    if (sawCard && isField(target)) {
+    if (typedCard && isField(target)) {
       clearTimeout(cardTypingTimer);
       cardTypingTimer = setTimeout(() => reportCard(scopeFor(target), false), 350);
     }
@@ -556,21 +563,23 @@ import {
 
   function reportCard(scope, submitted) {
     if (!prefs.askToSaveCards) return;
-    const parts = sawCard
+    const parts = typedCard
       ? captureCard(scope) || (scope !== document ? captureCard(document) : null)
       : null;
+    const now = Date.now();
+    // A click and the submit it causes both arrive here; say "submitted" once.
+    if (submitted && now - lastSubmittedAt < 2000) return;
     if (parts) {
       const sig = JSON.stringify(parts);
-      if (sig !== lastCardSig) {
-        lastCardSig = sig;
-        if (submitted) lastSubmittedAt = Date.now();
-        send('AUTOFILL_CAPTURE_CARD', { parts, submitted });
-        return;
-      }
+      // On a submit the parts go again even when unchanged: the background may
+      // have let go of a card that was typed a long while before paying.
+      if (sig === lastCardSig && !submitted) return;
+      lastCardSig = sig;
+      if (submitted) lastSubmittedAt = now;
+      send('AUTOFILL_CAPTURE_CARD', { parts, submitted });
+      return;
     }
     if (!submitted || !(lastCardSig || watchSubmit)) return;
-    const now = Date.now();
-    if (now - lastSubmittedAt < 2000) return;
     lastSubmittedAt = now;
     send('AUTOFILL_SUBMITTED');
   }
@@ -618,15 +627,16 @@ import {
 
   /** Something was submitted in `scope`: a form, a button, or Enter. */
   function commit(scope) {
-    if (prefs.askToSave && sawLogin) reportLogin(scope);
-    if (sawCard || watchSubmit) reportCard(scope, true);
+    if (prefs.askToSave && typedLogin) reportLogin(scope);
+    if (typedCard || watchSubmit) reportCard(scope, true);
   }
 
   document.addEventListener('submit', (e) => {
-    if (e.target instanceof HTMLFormElement) commit(e.target);
+    // A submit event a script made up and dispatched is not a submission.
+    if (e.isTrusted && e.target instanceof HTMLFormElement) commit(e.target);
   }, true);
   document.addEventListener('click', (e) => {
-    if (!e.isTrusted || !(sawLogin || sawCard || watchSubmit)) return;
+    if (!e.isTrusted || !(typedLogin || typedCard || watchSubmit)) return;
     const target = e.composedPath?.()[0] || e.target;
     if (!(target instanceof Element)) return;
     const control = target.closest(
@@ -636,7 +646,7 @@ import {
   }, true);
   document.addEventListener('change', (e) => {
     const target = e.composedPath?.()[0] || e.target;
-    if (sawCard && isField(target)) reportCard(scopeFor(target), false);
+    if (typedCard && isField(target)) reportCard(scopeFor(target), false);
   }, true);
 
   /* ------------------------------------------------------- the question */
@@ -693,19 +703,33 @@ import {
     setBarBusy(false);
 
     if (res?.success) {
-      if (action !== 'save') {
+      // Another question may have been waiting behind this one.
+      const followUp = () => {
         hideBar();
+        if (res.next) showPrompt(res.next);
+      };
+      if (action !== 'save') {
+        followUp();
         return;
       }
       // Leave a word on screen, then get out of the way.
       for (const node of ui.bar.querySelectorAll('.bar-actions, .bar-select')) node.remove();
       setBarStatus(res.message || 'Saved to MarkSyncr', 'done');
       clearTimeout(barTimer);
-      barTimer = setTimeout(hideBar, 2500);
+      barTimer = setTimeout(followUp, 2500);
       return;
     }
     if (res?.gone) {
       hideBar();
+      return;
+    }
+    if (res?.choose && res.prompt?.id === model.prompt.id) {
+      // There turned out to be more than one saved login this could be, which
+      // a question asked while the vault was locked could not know. Nothing
+      // was saved; show the list and let the person say which.
+      barModel = { type: 'prompt', title: res.prompt.title, detail: res.prompt.detail, prompt: res.prompt };
+      renderBar();
+      setBarStatus('Choose which saved login this is, then press Update.');
       return;
     }
     setBarStatus(
@@ -826,10 +850,15 @@ import {
     renderBar();
   }
 
+  /** Show the card offer a small frame asked for. Returns whether it is on screen. */
   function showOffer(message) {
-    if (!isTop || offerDismissed || barModel) return;
+    if (!isTop) return false;
+    if (barModel?.type === 'offer') return true;
+    // A save question is showing, or the person closed the offer: the frame
+    // that asked keeps its own button instead.
+    if (offerDismissed || barModel) return false;
     const items = Array.isArray(message.items) ? message.items : [];
-    if (!items.length && !message.locked) return;
+    if (!items.length && !message.locked) return false;
     barModel = {
       type: 'offer',
       title: message.locked ? 'MarkSyncr vault is locked' : 'Fill card with MarkSyncr',
@@ -838,6 +867,7 @@ import {
       locked: Boolean(message.locked),
     };
     renderBar();
+    return true;
   }
 
   /** Ask the background what is pending for this tab. Top frame only. */
@@ -926,11 +956,16 @@ import {
       case 'AUTOFILL_PROMPT':
         showPrompt(message.prompt);
         return false;
+      case 'AUTOFILL_PROMPT_CLEAR':
+        // The background took the question back (the form was submitted again
+        // with what the vault already has).
+        if (barModel?.type === 'prompt' && barModel.prompt.id === message.id) hideBar();
+        return false;
       case 'AUTOFILL_WATCH_SUBMIT':
         if (isTop) watchSubmit = true;
         return false;
       case 'AUTOFILL_OFFER':
-        showOffer(message);
+        sendResponse({ shown: showOffer(message) });
         return false;
       case 'AUTOFILL_TRIGGER':
         break;

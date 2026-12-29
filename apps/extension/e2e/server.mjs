@@ -108,6 +108,19 @@ const PAGES = {
   ),
   '/thanks': page('Thanks', '<p id="landed">Order placed.</p>'),
 
+  // One form that makes an account and takes a card.
+  '/join-and-pay': page(
+    'Join and pay',
+    `<form method="post" action="/thanks">
+      <label>Email <input id="email" type="email" autocomplete="username"></label>
+      <label>Choose a password <input id="newpass" type="password" autocomplete="new-password"></label>
+      <label>Card number <input id="num" autocomplete="cc-number" inputmode="numeric"></label>
+      <label>Expiry <input id="exp" autocomplete="cc-exp" placeholder="MM / YY"></label>
+      <label>CVC <input id="cvc" autocomplete="cc-csc"></label>
+      <button id="go" type="submit">Create account and pay</button>
+    </form>`
+  ),
+
   // A checkout that keeps each card field in a processor's own iframe.
   '/split': page(
     'Checkout',

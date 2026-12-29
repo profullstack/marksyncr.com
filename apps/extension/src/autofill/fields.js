@@ -395,6 +395,15 @@ function hasValue(el) {
   return typeof el.value === 'string' && el.value.trim() !== '';
 }
 
+/**
+ * Whether a hidden field's value could be a username. A hidden field named
+ * "login" is as often a flag ("1", "true") as it is the account name.
+ */
+function looksLikeUsername(value) {
+  const text = String(value || '').trim();
+  return text.length >= 3 && !/^(true|false|yes|no|on|off|null|undefined)$/i.test(text);
+}
+
 function isUsernameToken(el) {
   const tokens = autocompleteTokens(el);
   return tokens.includes('username') || tokens.includes('email');
@@ -457,18 +466,24 @@ export function captureLogin(scope, opts = {}) {
       password = repeated;
       kind = 'signup';
     } else {
-      const fresh = passwords.filter(isNew);
-      const current = passwords.filter(isCurrent);
-      if (fresh.length === 1) password = fresh[0].value;
-      else if (current.length === 1) password = passwords.find((el) => el !== current[0]).value;
-      else return null;
+      // Two different passwords are "current, then new" only when the form
+      // says so: the first marked current, or the second (and only the second)
+      // marked new. A sign-up whose confirmation was mistyped also has two
+      // different values, with the first one marked new, and neither of those
+      // is a password worth offering to save.
+      const firstIsCurrent = isCurrent(passwords[0]) && !isCurrent(passwords[1]);
+      const onlySecondIsNew = isNew(passwords[1]) && !isNew(passwords[0]);
+      if (!firstIsCurrent && !onlySecondIsNew) return null;
+      password = values[1];
       kind = 'change';
     }
   } else {
-    // Current, new, confirm. Without a matching pair the form will not submit.
-    if (repeated === undefined) return null;
-    password = repeated;
-    kind = values.every((value) => value === repeated) ? 'signup' : 'change';
+    // Current, new, confirm, in that order. The new password is the pair at
+    // the end; a mismatch there means the form will not go through. (A pair at
+    // the start is the current password retyped as the new one, not a new one.)
+    if (values[1] !== values[2]) return null;
+    password = values[1];
+    kind = 'change';
   }
   if (!password || password.length > MAX_PASSWORD_LENGTH) return null;
 
@@ -489,6 +504,7 @@ export function captureLogin(scope, opts = {}) {
         hasValue(el) &&
         !isPassword(el) &&
         !visible(el) &&
+        looksLikeUsername(el.value) &&
         (isUsernameToken(el) ||
           (el.getAttribute('type') || '').toLowerCase() === 'email' ||
           CARRIED_USERNAME_NAME.test(el.name || '') ||

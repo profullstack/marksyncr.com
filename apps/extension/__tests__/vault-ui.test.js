@@ -244,6 +244,9 @@ describe('describing an import before it is made', async () => {
     expect(described.notes[2]).toMatch(/^2 items have file attachments/);
     expect(described.notes[3]).toBe('3 custom fields are kept.');
     expect(described.notes[4]).toBe('1 authenticator key is kept.');
+    const marked = describeImport({ items: [{ type: 'login' }], summary: { reprompt: 2 } });
+    expect(marked.notes[0]).toMatch(/^2 items were set to ask for your master password again/);
+    expect(marked.notes[0]).toMatch(/does not do that yet/);
     expect(described.skipped).toHaveLength(1);
   });
 

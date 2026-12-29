@@ -104,13 +104,15 @@ function bitwardenUris(raw) {
 }
 
 /** Bitwarden's password history, newest first, capped at the schema's limit. */
-function bitwardenHistory(raw) {
+function bitwardenHistory(raw, fallbackDate = '') {
   if (!Array.isArray(raw)) return [];
   const out = [];
   for (const entry of raw) {
     const password = str(entry?.password);
     if (!password) continue;
-    out.push({ password, changedAt: str(entry?.lastUsedDate) });
+    // An entry with no date of its own takes the item's: an empty string is
+    // not a timestamp, and shows up as "Invalid Date" wherever it is printed.
+    out.push({ password, changedAt: str(entry?.lastUsedDate) || fallbackDate });
   }
   out.sort((a, b) => (a.changedAt < b.changedAt ? 1 : a.changedAt > b.changedAt ? -1 : 0));
   return out.slice(0, MAX_HISTORY_ENTRIES);
@@ -132,7 +134,14 @@ function bitwardenFields(raw) {
     const value = str(entry.value);
     if (!name && !value) continue;
     const type = BW_FIELD_KIND[Number(entry.type)] || 'text';
-    out.push({ name, value, type, ...(type === 'hidden' ? { hidden: true } : {}) });
+    out.push({
+      name,
+      value,
+      type,
+      ...(type === 'hidden' ? { hidden: true } : {}),
+      // A linked field has no value of its own: what it points at is its id.
+      ...(type === 'linked' && entry.linkedId != null ? { linkedId: entry.linkedId } : {}),
+    });
   }
   return out;
 }
@@ -151,6 +160,8 @@ function emptySummary() {
     attachments: 0,
     customFields: 0,
     totp: 0,
+    /** Items Bitwarden re-asked the master password for. Carried, not enforced. */
+    reprompt: 0,
   };
 }
 
@@ -243,6 +254,11 @@ function parseBitwardenObject(parsed) {
     if (createdAt) common.createdAt = createdAt;
     if (updatedAt) common.updatedAt = updatedAt;
     if (fields.length > 0) common.fields = fields;
+    // Bitwarden's "ask for the master password again before showing this".
+    // Nothing here enforces it yet, but it is the person's own marking of what
+    // is sensitive, so it is carried rather than dropped, and counted so the
+    // import can say it is not enforced.
+    if (Number(raw.reprompt) === 1) common.reprompt = 1;
 
     const type = Number(raw.type);
     try {
@@ -308,7 +324,7 @@ function parseBitwardenObject(parsed) {
       } else if (type === BW_TYPE.LOGIN) {
         const login = raw.login || {};
         const uris = bitwardenUris(login.uris);
-        const history = bitwardenHistory(raw.passwordHistory);
+        const history = bitwardenHistory(raw.passwordHistory, updatedAt || createdAt);
         item = createItem('login', {
           ...common,
           name: common.name || hostOf(uris[0]?.uri || ''),
@@ -335,6 +351,7 @@ function parseBitwardenObject(parsed) {
       summary.total += 1;
       summary.byType[item.type] = (summary.byType[item.type] || 0) + 1;
       summary.customFields += fields.length;
+      if (item.reprompt === 1) summary.reprompt += 1;
       if (Array.isArray(raw.attachments) && raw.attachments.length > 0) summary.attachments += 1;
       const groupIds = [
         str(raw.folderId),

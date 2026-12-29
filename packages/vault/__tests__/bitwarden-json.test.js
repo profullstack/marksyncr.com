@@ -198,7 +198,7 @@ describe('what a Bitwarden export holds beyond the basics', () => {
       { name: 'Security answer', value: 'Rex', type: 'hidden', hidden: true },
       { name: 'Member no', value: 'A-4417', type: 'text' },
       { name: 'Paperless', value: 'true', type: 'boolean' },
-      { name: 'Linked', value: '', type: 'linked' },
+      { name: 'Linked', value: '', type: 'linked', linkedId: 100 },
     ]);
     expect(parsed.summary.customFields).toBe(4);
   });
@@ -301,6 +301,40 @@ describe('what a Bitwarden export holds beyond the basics', () => {
     const parsed = parseBitwardenJson(text);
     expect(parsed.items).toHaveLength(1);
     expect(parsed.summary).toMatchObject({ inFolders: 1, folderCount: 1 });
+  });
+
+  it('carries the re-prompt marking, and counts it only on what was imported', () => {
+    const parsed = parseBitwardenJson(
+      exportOf([
+        { type: 1, name: 'Bank', reprompt: 1, login: { username: 'a', password: 'b' } },
+        { type: 1, name: 'Forum', reprompt: 0, login: { username: 'a', password: 'b' } },
+        { type: 9, name: 'Unknown kind', reprompt: 1 },
+      ])
+    );
+    expect(parsed.items[0].reprompt).toBe(1);
+    expect('reprompt' in parsed.items[1]).toBe(false);
+    expect(parsed.summary.reprompt).toBe(1);
+  });
+
+  it('dates an undated history entry from the item, never with an empty string', () => {
+    const parsed = parseBitwardenJson(
+      exportOf([
+        {
+          type: 1,
+          name: 'Old',
+          revisionDate: '2026-03-01T00:00:00.000Z',
+          login: { username: 'a', password: 'now' },
+          passwordHistory: [
+            { password: 'undated' },
+            { password: 'dated', lastUsedDate: '2026-02-01T00:00:00.000Z' },
+          ],
+        },
+      ])
+    );
+    expect(parsed.items[0].history).toEqual([
+      { password: 'undated', changedAt: '2026-03-01T00:00:00.000Z' },
+      { password: 'dated', changedAt: '2026-02-01T00:00:00.000Z' },
+    ]);
   });
 
   it('reports an empty summary for a file it cannot read', () => {

@@ -40,7 +40,13 @@ import {
   syncAdblockFromCloud,
 } from './adblock.js';
 import { handleAutofillMessage, initAutofill } from './autofill.js';
-import { handleAutofillSaveMessage, initAutofillSave } from './autofill-save.js';
+import {
+  handleAutofillSaveMessage,
+  initAutofillSave,
+  forgetAllPending,
+  isAutofillPurgeAlarm,
+  purgeExpired,
+} from './autofill-save.js';
 import { initBlockedLog, getBlockedRequests, clearBlockedRequests } from './blocked-log.js';
 import {
   initSecurityShield,
@@ -3687,7 +3693,11 @@ browser.runtime.onMessage.addListener((message, sender) => {
       return unlockVaultSession(message.payload?.password);
 
     case 'VAULT_LOCK':
-      return lockVault();
+      // Locking by hand means "forget what you are holding": that includes a
+      // login or card typed a moment ago and not yet saved.
+      return forgetAllPending()
+        .catch(() => {})
+        .then(() => lockVault());
 
     case 'VAULT_RECOVER':
       return recoverVault(message.payload?.recoveryKey, message.payload?.newPassword);
@@ -3843,6 +3853,12 @@ browser.alarms.onAlarm.addListener(async (alarm) => {
   if (isVaultLockAlarm(alarm.name)) {
     console.log('[MarkSyncr] ⏰ Vault auto-lock triggered');
     await lockVault();
+    return;
+  }
+
+  // A save question nobody answered: drop what was captured for it.
+  if (isAutofillPurgeAlarm(alarm.name)) {
+    await purgeExpired().catch(() => {});
     return;
   }
 

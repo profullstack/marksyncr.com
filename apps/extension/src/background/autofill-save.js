@@ -17,7 +17,8 @@
  * thirty seconds idle, and a sign-in usually navigates, so the question has to
  * outlive both the worker and the page it was asked on. Session storage is
  * memory only, never written to disk, closed to content scripts, and cleared
- * when the browser closes. A prompt nobody answers expires after a few minutes.
+ * when the browser closes. A prompt nobody answers expires after a few minutes,
+ * and an alarm removes it then even if nothing else happens.
  */
 
 import browser from 'webextension-polyfill';
@@ -35,7 +36,13 @@ import {
   getAutofillPrefs,
   isExtensionPage,
 } from './autofill.js';
-import { loginMatchScore, parseUrl, isSecurePage, registrableDomain } from '../autofill/match.js';
+import {
+  loginMatchScore,
+  loginSiteScore,
+  parseUrl,
+  isSecurePage,
+  registrableDomain,
+} from '../autofill/match.js';
 import {
   assembleCard,
   isCompleteCard,
@@ -48,23 +55,31 @@ import {
 
 const PENDING_KEY = 'autofill-pending';
 export const AUTOFILL_NEVER_KEY = 'autofill-never';
+const PURGE_ALARM_NAME = 'marksyncr-autofill-purge';
 
 /** A prompt nobody answered is dropped after this long. */
 const PROMPT_TTL_MS = 5 * 60 * 1000;
 /** Card parts typed into a checkout that was never submitted. */
-const CARD_DRAFT_TTL_MS = 15 * 60 * 1000;
+const CARD_DRAFT_TTL_MS = 10 * 60 * 1000;
 /** A username from the first step of a two-step sign-in. */
 const USERNAME_TTL_MS = 10 * 60 * 1000;
 /** A page that changes this soon after a complete card was typed was a checkout. */
 const CARD_NAVIGATION_MS = 2 * 60 * 1000;
+/** A part that arrives this soon after a submit was typed before it. */
+const LATE_PART_MS = 1500;
+/** How long a vault read or write may take before the question gives up on it. */
+const VAULT_TIMEOUT_MS = 20_000;
 
 /**
- * How long to wait before showing the question on the page it was asked on.
- * A sign-in usually navigates within this, and the next page shows it instead;
- * waiting avoids a bar that flashes up and is torn down with the page.
- * Exported so the tests do not have to wait.
+ * Delays, exported so the tests do not have to wait.
  */
 export const timing = {
+  /**
+   * How long to wait before showing the question on the page it was asked on.
+   * A sign-in usually navigates within this, and the next page shows it
+   * instead; waiting avoids a bar that flashes up and is torn down with the
+   * page.
+   */
   pushDelayMs: 1200,
   /**
    * How long after a submit a card is put together. The field typed last,
@@ -84,9 +99,10 @@ const LOGIN_KINDS = new Set(['login', 'signup', 'change', 'identifier']);
 const CARD_PART_KINDS = ['ccNumber', 'ccExp', 'ccExpMonth', 'ccExpYear', 'ccCsc', 'ccName'];
 
 /* ------------------------------------------------------------ pending state
-   One record per tab: { prompt?, card?, user? }. Every read-modify-write goes
-   through `exclusive`, because a split checkout reports its card from several
-   frames at the same instant and two interleaved writes would lose a part. */
+   One record per tab: { prompts: [], card?, user? }. Every read-modify-write
+   goes through `exclusive`, because a split checkout reports its card from
+   several frames at the same instant and two interleaved writes would lose a
+   part. */
 
 const memory = new Map();
 let chain = Promise.resolve();
@@ -96,6 +112,28 @@ function exclusive(task) {
   chain = run.catch(() => {});
   return run;
 }
+
+/**
+ * Give up on a vault call that never answers. The pending state is locked
+ * while one is in flight, so a request that hangs would otherwise hold up
+ * every tab's question, not just its own.
+ */
+function withTimeout(promise, fallback) {
+  let timer;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(fallback), VAULT_TIMEOUT_MS);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+const unlockedItems = () =>
+  withTimeout(getUnlockedItems(), { success: false, error: 'The vault did not answer in time' });
+const hasVault = () => withTimeout(vaultExists(), false);
+const save = (item) =>
+  withTimeout(saveItem(item), {
+    success: false,
+    error: 'Saving took too long. Check your connection and press Save again.',
+  });
 
 async function readAll() {
   if (!browser.storage.session) return Object.fromEntries(memory);
@@ -107,31 +145,74 @@ async function readAll() {
   }
 }
 
-async function writeAll(all) {
+/** Drop whatever has expired. Returns whether anything is left. */
+function prune(all) {
   const now = Date.now();
   for (const [tabId, state] of Object.entries(all)) {
-    if (state.prompt && now - state.prompt.at > PROMPT_TTL_MS) delete state.prompt;
+    const prompts = (state.prompts || []).filter((prompt) => now - prompt.at <= PROMPT_TTL_MS);
+    if (prompts.length) state.prompts = prompts;
+    else delete state.prompts;
     if (state.card && now - state.card.at > CARD_DRAFT_TTL_MS) delete state.card;
     if (state.user && now - state.user.at > USERNAME_TTL_MS) delete state.user;
-    if (!state.prompt && !state.card && !state.user) delete all[tabId];
+    if (!state.prompts && !state.card && !state.user) delete all[tabId];
   }
+  return Object.keys(all).length > 0;
+}
+
+async function writeAll(all) {
+  const remaining = prune(all);
   if (!browser.storage.session) {
     memory.clear();
     for (const [tabId, state] of Object.entries(all)) memory.set(tabId, state);
-    return;
+  } else {
+    try {
+      if (!remaining) await browser.storage.session.remove(PENDING_KEY);
+      else await browser.storage.session.set({ [PENDING_KEY]: all });
+    } catch {
+      /* nothing pending is better than throwing into a message handler */
+    }
   }
+  // Expiry is otherwise only noticed by the next write. An alarm makes sure a
+  // captured secret does not sit in memory past its time because nothing else
+  // happened; alarms, unlike timers, outlive the service worker.
   try {
-    if (Object.keys(all).length === 0) await browser.storage.session.remove(PENDING_KEY);
-    else await browser.storage.session.set({ [PENDING_KEY]: all });
+    if (remaining) await browser.alarms?.create(PURGE_ALARM_NAME, { delayInMinutes: 6 });
+    else await browser.alarms?.clear(PURGE_ALARM_NAME);
   } catch {
-    /* nothing pending is better than throwing into a message handler */
+    /* the next write prunes instead */
   }
 }
 
-/** A prompt that is still current, or null. */
-function livePrompt(state) {
-  const prompt = state?.prompt;
-  return prompt && Date.now() - prompt.at <= PROMPT_TTL_MS ? prompt : null;
+/** True when the alarm belongs to this module. */
+export function isAutofillPurgeAlarm(alarmName) {
+  return alarmName === PURGE_ALARM_NAME;
+}
+
+/** Remove everything that has expired. Run by the alarm. */
+export function purgeExpired() {
+  return exclusive(async () => writeAll(await readAll()));
+}
+
+/** A tab's prompts that are still current, oldest first. */
+function livePrompts(state) {
+  const now = Date.now();
+  return (state?.prompts || [])
+    .filter((prompt) => now - prompt.at <= PROMPT_TTL_MS)
+    .sort((a, b) => a.at - b.at);
+}
+
+/**
+ * Keep a prompt for a tab. One question per kind: a newer login question
+ * replaces an older one, but a checkout that makes an account and takes a card
+ * in one go has both asked about, one after the other.
+ */
+function putPrompt(state, prompt) {
+  state.prompts = [...(state.prompts || []).filter((p) => p.kind !== prompt.kind), prompt];
+}
+
+function dropPrompt(state, id) {
+  state.prompts = (state.prompts || []).filter((prompt) => prompt.id !== id);
+  if (!state.prompts.length) delete state.prompts;
 }
 
 /** Forget everything pending for a tab. */
@@ -144,7 +225,7 @@ export function forgetTab(tabId) {
   });
 }
 
-/** Forget everything pending, everywhere. */
+/** Forget everything pending, everywhere. Called when the vault is locked by hand. */
 export function forgetAllPending() {
   return exclusive(() => writeAll({}));
 }
@@ -207,12 +288,15 @@ const normalizeUsername = (value) =>
  * - `none`: it is already in the vault, exactly.
  * - `update`: a login for this site exists and this is a different password
  *   for it (or the password of one saved without a username). `targetIds` are
- *   the logins it could be; `allowNew` says it might equally be a new one.
+ *   the logins it could be, likeliest first; `allowNew` says it might equally
+ *   be a new one.
  * - `save`: nothing saved for this site matches.
  *
- * "This site" is the same test that decides where a login may be filled
- * (../autofill/match.js), so the question is only ever about a login that
- * would actually be offered here.
+ * "For this site" is wider than "would be filled on this page". A login whose
+ * rule keeps it off this exact page (pinned to another address, or set never
+ * to fill) is still the same login; treating it as absent would ask to save
+ * it again on every sign-in, and saving would make a second copy with the
+ * default rule, which fills where the person said not to.
  *
  * @param {Object[]} items decrypted vault items
  * @param {string} pageUrl the frame's URL, from the browser
@@ -224,22 +308,37 @@ const normalizeUsername = (value) =>
 export function evaluateLogin(items, pageUrl, captured) {
   const scored = items
     .filter((item) => item.type === 'login')
-    .map((item) => ({ item, score: loginMatchScore(item, pageUrl) }))
-    .filter(({ score }) => score > 0);
+    .map((item) => ({
+      item,
+      fill: loginMatchScore(item, pageUrl),
+      site: loginSiteScore(item, pageUrl),
+    }))
+    .filter(({ fill, site }) => fill > 0 || site > 0);
   const all = scored.map(({ item }) => item);
-  // A login saved for this exact host is a better guess than one saved for a
-  // parent or child host, where the same username may be a different account.
-  const sameHost = new Set(scored.filter(({ score }) => score === 2).map(({ item }) => item.id));
-  const preferSameHost = (list) => {
-    const exact = list.filter((item) => sameHost.has(item.id));
-    return (exact.length ? exact : list).map((item) => item.id);
+  const scoreOf = new Map(scored.map((entry) => [entry.item.id, entry]));
+
+  // Likeliest first: a login that fills on this exact host, then any that
+  // fills here, then the ones for this site whose rule keeps them off this
+  // page. Only the best non-empty tier is offered.
+  const likeliest = (list) => {
+    const tiers = [
+      (entry) => entry.fill === 2,
+      (entry) => entry.fill > 0,
+      (entry) => entry.site === 2,
+      () => true,
+    ];
+    for (const inTier of tiers) {
+      const tier = list.filter((item) => inTier(scoreOf.get(item.id)));
+      if (tier.length) return tier.map((item) => item.id);
+    }
+    return [];
   };
 
   const username = normalizeUsername(captured.username);
   if (username) {
     const same = all.filter((item) => normalizeUsername(item.login?.username) === username);
     if (same.some((item) => item.login?.password === captured.password)) return { action: 'none' };
-    if (same.length) return { action: 'update', targetIds: preferSameHost(same), allowNew: false };
+    if (same.length) return { action: 'update', targetIds: likeliest(same), allowNew: false };
 
     // Saved without a username (an import often does that) but with this very
     // password: it is the same login, and what it lacks is the username.
@@ -247,8 +346,7 @@ export function evaluateLogin(items, pageUrl, captured) {
       (item) =>
         !normalizeUsername(item.login?.username) && item.login?.password === captured.password
     );
-    if (blank.length)
-      return { action: 'update', targetIds: preferSameHost(blank), allowNew: false };
+    if (blank.length) return { action: 'update', targetIds: likeliest(blank), allowNew: false };
     return { action: 'save' };
   }
 
@@ -256,7 +354,7 @@ export function evaluateLogin(items, pageUrl, captured) {
   if (all.length === 0) return { action: 'save' };
   // No username to go by, and a password nothing here has: it could be a
   // changed password for any of them, or another account altogether.
-  return { action: 'update', targetIds: preferSameHost(all), allowNew: true };
+  return { action: 'update', targetIds: likeliest(all), allowNew: true };
 }
 
 function loginChoiceLabel(item) {
@@ -264,9 +362,20 @@ function loginChoiceLabel(item) {
   return username ? `${item.name || 'Login'} (${username})` : item.name || 'Login';
 }
 
+/** The logins an update could apply to, as the bar lists them. */
+function loginChoices(decision, items) {
+  if (decision.action !== 'update') return [];
+  const byId = new Map(items.map((item) => [item.id, item]));
+  const choices = decision.targetIds
+    .filter((id) => byId.has(id))
+    .map((id) => ({ id, label: loginChoiceLabel(byId.get(id)) }));
+  if (decision.allowNew) choices.push({ id: NEW_ITEM, label: 'Save as a new login' });
+  return choices;
+}
+
 function buildLoginPrompt({ tabId, url, captured, decision, items, locked }) {
   const page = parseUrl(url);
-  const prompt = {
+  return {
     id: globalThis.crypto.randomUUID(),
     kind: 'login',
     mode: decision.action === 'update' ? 'update' : 'save',
@@ -277,16 +386,15 @@ function buildLoginPrompt({ tabId, url, captured, decision, items, locked }) {
     pageUrl: url,
     locked: Boolean(locked),
     login: { username: captured.username, password: captured.password },
-    choices: [],
+    choices: loginChoices(decision, items),
   };
-  if (decision.action === 'update') {
-    const byId = new Map(items.map((item) => [item.id, item]));
-    prompt.choices = decision.targetIds
-      .filter((id) => byId.has(id))
-      .map((id) => ({ id, label: loginChoiceLabel(byId.get(id)) }));
-    if (decision.allowNew) prompt.choices.push({ id: NEW_ITEM, label: 'Save as a new login' });
-  }
-  return prompt;
+}
+
+/** Take a question down from the page it is showing on. */
+function clearOnPage(tabId, id) {
+  Promise.resolve(
+    browser.tabs.sendMessage(tabId, { type: 'AUTOFILL_PROMPT_CLEAR', id }, { frameId: 0 })
+  ).catch(() => {});
 }
 
 /**
@@ -313,6 +421,8 @@ export async function onCaptureLogin(payload, sender) {
 
   const tabId = sender.tab.id;
   const site = registrableDomain(page.host);
+  const origin = new URL(url).origin;
+  let withdrawn = null;
 
   const prompted = await exclusive(async () => {
     const all = await readAll();
@@ -327,20 +437,26 @@ export async function onCaptureLogin(payload, sender) {
       return false;
     }
 
+    // Only a plain sign-in takes the remembered username. A change-password or
+    // sign-up form that shows none is not the second step of anything, and the
+    // last address typed into some one-field form on this site is not its user.
     const remembered =
-      state.user && state.user.site === site && Date.now() - state.user.at <= USERNAME_TTL_MS
+      kind === 'login' &&
+      state.user &&
+      state.user.site === site &&
+      Date.now() - state.user.at <= USERNAME_TTL_MS
         ? state.user.username
         : '';
     const captured = { username: username || remembered, password, kind };
 
-    const vault = await getUnlockedItems();
+    const vault = await unlockedItems();
     let prompt = null;
     if (vault.success) {
       const decision = evaluateLogin(vault.items, url, captured);
       if (decision.action !== 'none') {
         prompt = buildLoginPrompt({ tabId, url, captured, decision, items: vault.items });
       }
-    } else if (vault.locked && (await vaultExists())) {
+    } else if (vault.locked && (await hasVault())) {
       // Locked, so there is no telling new from changed from already saved.
       // Ask, and work that out when the answer comes and the vault is open.
       prompt = buildLoginPrompt({
@@ -353,12 +469,24 @@ export async function onCaptureLogin(payload, sender) {
       });
     }
 
-    const earlier = state.prompt;
-    if (prompt) state.prompt = prompt;
-    else if (earlier?.kind === 'login' && earlier.origin === new URL(url).origin) {
-      // The same form was submitted again with what the vault already has:
-      // the earlier question was about a mistyped password.
-      delete state.prompt;
+    if (prompt) {
+      putPrompt(state, prompt);
+    } else if (vault.success) {
+      // The vault already has this. If the same form, for the same account,
+      // was asked about a moment ago, that was a mistyped password: take the
+      // question back. A question about another account stays.
+      const earlier = livePrompts(state).find(
+        (p) =>
+          p.kind === 'login' &&
+          p.origin === origin &&
+          (!p.login.username ||
+            !captured.username ||
+            normalizeUsername(p.login.username) === normalizeUsername(captured.username))
+      );
+      if (earlier) {
+        dropPrompt(state, earlier.id);
+        withdrawn = earlier.id;
+      }
     }
     delete state.user;
     all[tabId] = state;
@@ -366,6 +494,7 @@ export async function onCaptureLogin(payload, sender) {
     return Boolean(prompt);
   });
 
+  if (withdrawn) clearOnPage(tabId, withdrawn);
   if (prompted) schedulePush(tabId);
   return { success: true, prompted };
 }
@@ -400,6 +529,36 @@ export function evaluateCard(items, card) {
   return unchanged ? { action: 'none' } : { action: 'update', targetId: same[0].id };
 }
 
+/** The page a card is being typed on: its address without query or fragment. */
+function pageKey(url) {
+  try {
+    const parsed = new URL(url);
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Where a card report came from, if it is somewhere a card may be read.
+ *
+ * The same rules as filling: a secure page, and the top frame, a same-site
+ * frame or a payment processor's frame under a secure page.
+ * @returns {Promise<{ refused: true } | null | { tabId: number, topUrl: string, page: string, host: string }>}
+ *   `refused` for a sender that is not our content script, null for a frame a
+ *   card is not read from.
+ */
+async function cardContext(sender) {
+  const url = frameUrl(sender);
+  if (!url) return { refused: true };
+  if (!isSecurePage(url) || !(await cardFrameAllowed(sender, {}))) return null;
+  const tabId = sender.tab.id;
+  const topUrl = sender.frameId ? await topFrameUrl(tabId) : url;
+  const top = parseUrl(topUrl);
+  if (!top || !isSecurePage(topUrl)) return null;
+  return { tabId, topUrl, page: pageKey(topUrl), host: top.host };
+}
+
 /**
  * Turn a tab's finished card draft into a prompt. Called with the pending
  * state already held; mutates `state` and returns whether a prompt was made.
@@ -410,7 +569,7 @@ async function promptForCard(tabId, state) {
   if (!isCompleteCard(card)) return false;
   const host = parseUrl(draft.topUrl)?.host || '';
 
-  const vault = await getUnlockedItems();
+  const vault = await unlockedItems();
   let prompt = null;
   if (vault.success) {
     const decision = evaluateCard(vault.items, card);
@@ -418,13 +577,13 @@ async function promptForCard(tabId, state) {
     if (decision.action === 'update') {
       prompt = buildCardPrompt({ tabId, host, card, mode: 'update', targetId: decision.targetId });
     }
-  } else if (vault.locked && (await vaultExists())) {
+  } else if (vault.locked && (await hasVault())) {
     prompt = buildCardPrompt({ tabId, host, card, mode: 'save', locked: true });
   }
 
   // The draft is spent either way: asked about, or already in the vault.
   delete state.card;
-  if (prompt) state.prompt = prompt;
+  if (prompt) putPrompt(state, prompt);
   return Boolean(prompt);
 }
 
@@ -442,20 +601,14 @@ function watchForSubmit(tabId) {
  * @param {browser.Runtime.MessageSender} sender
  */
 export async function onCaptureCard(payload, sender) {
-  const url = frameUrl(sender);
-  if (!url) return { success: false, error: 'Not allowed' };
-  // The same rules as filling: a secure page, and a frame a card could go to.
-  if (!isSecurePage(url) || !(await cardFrameAllowed(sender, {}))) {
-    return { success: true, prompted: false };
-  }
-  const tabId = sender.tab.id;
-  const topUrl = sender.frameId ? await topFrameUrl(tabId) : url;
-  const top = parseUrl(topUrl);
-  if (!top || !isSecurePage(topUrl)) return { success: true, prompted: false };
+  const context = await cardContext(sender);
+  if (context?.refused) return { success: false, error: 'Not allowed' };
+  if (!context) return { success: true, prompted: false };
+  const { tabId } = context;
 
   const prefs = await getAutofillPrefs();
   if (!prefs.askToSaveCards) return { success: true, prompted: false };
-  if (await isNever('cards', top.host)) return { success: true, prompted: false };
+  if (await isNever('cards', context.host)) return { success: true, prompted: false };
 
   const parts = {};
   for (const kind of CARD_PART_KINDS) {
@@ -469,20 +622,36 @@ export async function onCaptureCard(payload, sender) {
   await exclusive(async () => {
     const all = await readAll();
     const state = all[tabId] || {};
-    const fresh = state.card && Date.now() - state.card.at <= CARD_DRAFT_TTL_MS;
-    const draft = fresh ? state.card : { parts: {}, submitted: false, watching: false };
+    const now = Date.now();
+    // A draft belongs to the page it was typed on. Parts from another page,
+    // or another site altogether, start a new one rather than being mixed
+    // into a card somebody began typing somewhere else in this tab.
+    const current =
+      state.card && now - state.card.at <= CARD_DRAFT_TTL_MS && state.card.page === context.page;
+    const draft = current ? state.card : { parts: {}, submitted: false, watching: false };
     draft.parts = { ...draft.parts, ...parts };
-    draft.at = Date.now();
-    draft.topUrl = topUrl.split('#')[0];
-    if (payload?.submitted === true) draft.submitted = true;
+    draft.at = now;
+    draft.topUrl = context.topUrl.split('#')[0];
+    draft.page = context.page;
     state.card = draft;
 
     if (isCompleteCard(assembleCard(draft.parts))) {
-      if (draft.submitted) settle = true;
-      else if (!draft.watching) {
+      // Submitted with this report, or a moment before it: the part that
+      // completes the card was typed before the button was pressed and only
+      // reported as it lost focus.
+      const justSubmitted = draft.submitAt && now - draft.submitAt <= LATE_PART_MS;
+      if (payload?.submitted === true || draft.submitted || justSubmitted) {
+        draft.submitted = true;
+        settle = true;
+      } else if (!draft.watching) {
         draft.watching = true;
         watch = true;
       }
+    } else if (payload?.submitted === true) {
+      // Something was submitted, but there is no whole card yet (a "Continue"
+      // between steps, say). Remembered briefly, never as "this card was paid
+      // with": the rest may be typed minutes later, before any payment.
+      draft.submitAt = now;
     }
     all[tabId] = state;
     await writeAll(all);
@@ -518,18 +687,24 @@ function scheduleCardPrompt(tabId) {
 
 /**
  * Something was submitted in the tab (a form, a Pay button, Enter). If a
- * complete card is waiting, this is the moment to ask about it.
+ * complete card is waiting on this page, this is the moment to ask about it.
  */
 export async function onSubmitted(sender) {
-  if (!frameUrl(sender)) return { success: false, error: 'Not allowed' };
-  const tabId = sender.tab.id;
+  const context = await cardContext(sender);
+  if (context?.refused) return { success: false, error: 'Not allowed' };
+  if (!context) return { success: true, prompted: false };
+  const { tabId } = context;
+
   const waiting = await exclusive(async () => {
     const all = await readAll();
-    const state = all[tabId];
-    if (!state?.card || Date.now() - state.card.at > CARD_DRAFT_TTL_MS) return false;
-    state.card.submitted = true;
+    const draft = all[tabId]?.card;
+    const now = Date.now();
+    if (!draft || now - draft.at > CARD_DRAFT_TTL_MS || draft.page !== context.page) return false;
+    const complete = isCompleteCard(assembleCard(draft.parts));
+    if (complete) draft.submitted = true;
+    else draft.submitAt = now;
     await writeAll(all);
-    return true;
+    return complete;
   });
   if (waiting) scheduleCardPrompt(tabId);
   return { success: true, prompted: waiting };
@@ -560,22 +735,25 @@ export function describePrompt(prompt) {
       neverLabel: 'Never on this site',
     };
   }
+  // When there is one login this would update, name it: "ann" on a parent
+  // domain and "ann" here can be two different saved items.
+  const only = base.choices.length === 1 ? base.choices[0].label : '';
   return {
     ...base,
     title:
       prompt.mode === 'update'
         ? 'Update this saved login in MarkSyncr?'
         : 'Save this login to MarkSyncr?',
-    detail: [prompt.login.username || 'No username', prompt.host].join(' · '),
+    detail: [only || prompt.login.username || 'No username', prompt.host].join(' · '),
     primary: prompt.mode === 'update' ? 'Update' : 'Save',
     neverLabel: 'Never for this site',
   };
 }
 
-/** Show a tab's pending prompt on the page currently in it. */
+/** Show a tab's oldest pending prompt on the page currently in it. */
 export async function pushPrompt(tabId) {
   const all = await readAll();
-  const prompt = livePrompt(all[tabId]);
+  const prompt = livePrompts(all[tabId])[0];
   if (!prompt) return false;
   try {
     await browser.tabs.sendMessage(
@@ -605,31 +783,39 @@ export async function onPageReady(sender) {
   const url = frameUrl(sender);
   if (!url || sender.frameId !== 0) return { success: false, error: 'Not allowed' };
   const tabId = sender.tab.id;
+  const page = pageKey(url);
 
   return exclusive(async () => {
     const all = await readAll();
     const state = all[tabId];
     if (!state) return { success: true, prompt: null, watchSubmit: false };
 
-    // A complete card, then the page changed: the checkout was submitted in a
-    // way no submit event showed (a script-driven redirect, say). A draft that
-    // was seen being submitted is left to its own timer.
     const draft = state.card;
-    const navigated =
-      draft &&
-      !draft.submitted &&
-      draft.topUrl !== url.split('#')[0] &&
-      Date.now() - draft.at <= CARD_NAVIGATION_MS &&
-      isCompleteCard(assembleCard(draft.parts));
-    // Submitted, but its timer never ran: the worker was stopped in between.
-    const orphaned = draft?.submitted && Date.now() - draft.at > timing.cardSettleMs + 2000;
-    if (navigated || orphaned) {
-      draft.submitted = true;
-      await promptForCard(tabId, state);
-      await writeAll(all);
+    if (draft) {
+      const now = Date.now();
+      const elsewhere = draft.page !== page;
+      // A complete card, then the page changed: the checkout was submitted in
+      // a way no submit event showed (a script-driven redirect, say).
+      const navigated =
+        elsewhere &&
+        !draft.submitted &&
+        now - draft.at <= CARD_NAVIGATION_MS &&
+        isCompleteCard(assembleCard(draft.parts));
+      // Submitted, but its timer never ran: the worker was stopped in between.
+      const orphaned = draft.submitted && now - draft.at > timing.cardSettleMs + 2000;
+      if (navigated || orphaned) {
+        draft.submitted = true;
+        await promptForCard(tabId, state);
+        await writeAll(all);
+      } else if (elsewhere && !draft.submitted) {
+        // Typed on a page that is gone, and never paid with. It must not wait
+        // here to be mixed into, or asked about on, whatever comes next.
+        delete state.card;
+        await writeAll(all);
+      }
     }
 
-    const prompt = livePrompt(state);
+    const prompt = livePrompts(state)[0];
     return {
       success: true,
       prompt: prompt ? describePrompt(prompt) : null,
@@ -641,7 +827,7 @@ export async function onPageReady(sender) {
 /* ---------------------------------------------------------------- answering */
 
 async function vaultItemsOrWhy() {
-  const vault = await getUnlockedItems();
+  const vault = await unlockedItems();
   if (vault.success) return { items: vault.items };
   if (vault.locked) {
     // Best effort: bring up the popup, where the vault is unlocked.
@@ -682,24 +868,31 @@ function saveLoginPrompt(prompt, targetId) {
 
     let existing = null;
     if (decision.action === 'update') {
+      const asNew = decision.allowNew && targetId === NEW_ITEM;
       const picked = decision.targetIds.includes(targetId) ? targetId : null;
-      // With a username to go by there is one login this can be. Without one
-      // it could be any login here or a new account, so a saved password is
-      // only replaced when the person named which: a question asked while the
-      // vault was locked offered no such choice, and gets a new login.
-      const wanted = decision.allowNew ? picked : picked || decision.targetIds[0];
-      existing = (wanted && items.find((item) => item.id === wanted)) || null;
+      const onlyOne = !decision.allowNew && decision.targetIds.length === 1;
+      if (!asNew && !picked && !onlyOne) {
+        // More than one login this could be, and the person has not said
+        // which. A question asked while the vault was locked showed no list at
+        // all. A saved password is never replaced on a guess: ask.
+        return { choose: true, choices: loginChoices(decision, items) };
+      }
+      if (!asNew) {
+        const wanted = picked || decision.targetIds[0];
+        existing = items.find((item) => item.id === wanted) || null;
+      }
     }
 
     if (existing) {
       const login = { password: prompt.login.password };
-      if (!existing.login?.username && prompt.login.username)
+      if (!existing.login?.username && prompt.login.username) {
         login.username = prompt.login.username;
-      const res = await saveItem(buildItem('login', { login }, existing));
+      }
+      const res = await save(buildItem('login', { login }, existing));
       return res.success ? { success: true, message: 'Login updated in MarkSyncr' } : res;
     }
 
-    const res = await saveItem(
+    const res = await save(
       buildItem('login', {
         name: prompt.host,
         login: {
@@ -727,12 +920,12 @@ function saveCardPrompt(prompt) {
         changes.cardholderName = card.cardholderName;
       }
       if (card.brand && !existing.card?.brand) changes.brand = card.brand;
-      const res = await saveItem(buildItem('card', { card: changes }, existing));
+      const res = await save(buildItem('card', { card: changes }, existing));
       return res.success ? { success: true, message: 'Card updated in MarkSyncr' } : res;
     }
 
     const tail = cardDigits(card.number).slice(-4);
-    const res = await saveItem(
+    const res = await save(
       buildItem('card', {
         name: `${card.brand || 'Card'} ending in ${tail}`,
         card: {
@@ -766,8 +959,8 @@ export async function onPromptAction(payload, sender) {
   return exclusive(async () => {
     const all = await readAll();
     const state = all[tabId];
-    const prompt = livePrompt(state);
-    if (!prompt || prompt.id !== payload?.id) return { success: false, gone: true };
+    const prompt = livePrompts(state).find((p) => p.id === payload?.id);
+    if (!prompt) return { success: false, gone: true };
 
     let result;
     if (action === 'dismiss') {
@@ -784,11 +977,24 @@ export async function onPromptAction(payload, sender) {
       return { success: false, error: 'Unknown action' };
     }
 
+    if (result?.choose) {
+      // Turn the question into the one that should have been asked, and hand
+      // it back for the bar to show its list.
+      prompt.mode = 'update';
+      prompt.locked = false;
+      prompt.choices = result.choices;
+      await writeAll(all);
+      return { success: false, choose: true, prompt: describePrompt(prompt) };
+    }
+
     // An answer that did not go through (locked, offline) leaves the prompt
     // in place to be answered again.
     if (result?.success) {
-      delete state.prompt;
+      dropPrompt(state, prompt.id);
+      const next = livePrompts(state)[0];
       await writeAll(all);
+      // Another question was waiting behind this one.
+      if (next) result = { ...result, next: describePrompt(next) };
     }
     return result || { success: false, error: 'Could not save' };
   });
@@ -801,6 +1007,7 @@ export async function onPromptAction(payload, sender) {
  * @returns {Promise<Object>|undefined}
  */
 export function handleAutofillSaveMessage(message, sender) {
+  const notAllowed = () => Promise.resolve({ success: false, error: 'Not allowed' });
   switch (message?.type) {
     case 'AUTOFILL_CAPTURE_LOGIN':
       return onCaptureLogin(message.payload, sender);
@@ -813,16 +1020,13 @@ export function handleAutofillSaveMessage(message, sender) {
     case 'AUTOFILL_PROMPT_ACTION':
       return onPromptAction(message.payload, sender);
     case 'AUTOFILL_GET_NEVER':
-      if (!isExtensionPage(sender))
-        return Promise.resolve({ success: false, error: 'Not allowed' });
+      if (!isExtensionPage(sender)) return notAllowed();
       return getNeverList().then((list) => ({ success: true, ...list }));
     case 'AUTOFILL_ADD_NEVER':
-      if (!isExtensionPage(sender))
-        return Promise.resolve({ success: false, error: 'Not allowed' });
+      if (!isExtensionPage(sender)) return notAllowed();
       return addNever(message.payload?.kind, message.payload?.site);
     case 'AUTOFILL_REMOVE_NEVER':
-      if (!isExtensionPage(sender))
-        return Promise.resolve({ success: false, error: 'Not allowed' });
+      if (!isExtensionPage(sender)) return notAllowed();
       return removeNever(message.payload?.kind, message.payload?.host);
     default:
       return undefined;

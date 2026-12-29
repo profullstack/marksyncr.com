@@ -56,11 +56,22 @@ export function isPublicSuffix(host) {
  * ("github.com", "github.com/login"), so a bare host is read as https.
  * @param {string} value
  */
+/**
+ * Whether a saved address needs "https://" put in front of it. True for a bare
+ * host, and for a bare host with a port: "localhost:8080" and "nas.local:5001"
+ * look like a scheme followed by a path to a URL parser, and were rejected as
+ * an unknown scheme.
+ */
+function lacksScheme(raw) {
+  if (/^[^/?#:@]+:\d{1,5}(?:[/?#]|$)/.test(raw)) return true;
+  return !/^[a-z][a-z0-9+.-]*:/i.test(raw);
+}
+
 export function parseUrl(value) {
   if (typeof value !== 'string') return null;
   let raw = value.trim();
   if (!raw) return null;
-  if (!/^[a-z][a-z0-9+.-]*:/i.test(raw)) raw = `https://${raw}`;
+  if (lacksScheme(raw)) raw = `https://${raw}`;
   let url;
   try {
     url = new URL(raw);
@@ -98,7 +109,7 @@ function fullUrl(value) {
   if (typeof value !== 'string') return null;
   let raw = value.trim();
   if (!raw) return null;
-  if (!/^[a-z][a-z0-9+.-]*:/i.test(raw)) raw = `https://${raw}`;
+  if (lacksScheme(raw)) raw = `https://${raw}`;
   let url;
   try {
     url = new URL(raw);
@@ -107,6 +118,10 @@ function fullUrl(value) {
   }
   if (url.protocol !== 'https:' && url.protocol !== 'http:') return null;
   url.hash = '';
+  // "https://bank.example@evil.test/" is evil.test. A rule is matched against
+  // where the page actually is, never against text in front of the "@".
+  url.username = '';
+  url.password = '';
   return url;
 }
 
@@ -181,6 +196,32 @@ export function loginMatchScore(item, pageUrl) {
     const uri = typeof entry === 'string' ? entry : entry?.uri;
     const rule = typeof entry === 'string' ? 'domain' : entry?.match || 'domain';
     best = Math.max(best, uriMatchScore(uri, pageUrl, rule));
+    if (best === 2) break;
+  }
+  return best;
+}
+
+/**
+ * Whether a login is for this site at all, whatever its rules say about this
+ * page: 2 for the same host, 1 for a subdomain or parent, 0 for another site.
+ *
+ * Not a test for filling; that is {@link loginMatchScore}. This answers a
+ * different question, "is the vault's copy of this login already here?", which
+ * a rule must not hide: a login pinned to one address, or set never to fill,
+ * is still saved, and offering to save it again would make a second copy.
+ * A `regex` entry is skipped, since a pattern has no host to compare.
+ *
+ * @param {Object} item a decrypted vault item
+ * @param {string} pageUrl
+ */
+export function loginSiteScore(item, pageUrl) {
+  if (item?.type !== 'login') return 0;
+  const uris = Array.isArray(item.login?.uris) ? item.login.uris : [];
+  let best = 0;
+  for (const entry of uris) {
+    if (typeof entry !== 'string' && entry?.match === 'regex') continue;
+    const uri = typeof entry === 'string' ? entry : entry?.uri;
+    best = Math.max(best, uriMatchScore(uri, pageUrl, 'domain'));
     if (best === 2) break;
   }
   return best;

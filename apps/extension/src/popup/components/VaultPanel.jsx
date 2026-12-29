@@ -285,6 +285,8 @@ export function VaultPanel() {
     if (res?.success) {
       setEditing(null);
       await loadItems(showTrash);
+      // A login just added or re-pointed may now belong to this page.
+      await loadSite();
       notify('Saved');
     }
     return res;

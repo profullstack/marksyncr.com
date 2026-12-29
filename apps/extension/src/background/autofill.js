@@ -20,7 +20,7 @@
  */
 
 import browser from 'webextension-polyfill';
-import { getUnlockedItems } from './vault-session.js';
+import { getUnlockedItems, vaultExists } from './vault-session.js';
 import {
   loginMatchScore,
   isSecurePage,
@@ -140,7 +140,14 @@ export async function queryForFrame(payload, sender) {
   const kind = payload?.kind === 'card' ? 'card' : 'login';
 
   const res = await getUnlockedItems();
-  if (!res.success) return { success: false, locked: Boolean(res.locked), error: res.error };
+  if (!res.success) {
+    // "Locked" is also what a browser with no vault at all looks like: one
+    // that only syncs bookmarks, or is signed out. There is nothing to unlock
+    // there, so there is nothing to offer, and a sign-in page must not grow a
+    // "vault is locked" menu for someone who never made a vault.
+    if (res.locked && !(await vaultExists())) return { success: true, kind, items: [] };
+    return { success: false, locked: Boolean(res.locked), error: res.error };
+  }
 
   const insecure = kind === 'card' && !isSecurePage(url);
   const matches = candidatesFor(res.items, kind, url).map(summarize);
@@ -306,16 +313,20 @@ export async function offerCardInTop(sender) {
 
   const res = await getUnlockedItems();
   if (!res.success && !res.locked) return { success: false };
+  if (!res.success && !(await vaultExists())) return { success: true, shown: false };
   const items = res.success ? candidatesFor(res.items, 'card', url).map(summarize) : [];
   if (res.success && items.length === 0) return { success: true, shown: false };
 
   try {
-    await browser.tabs.sendMessage(
+    // The top frame says whether it took the offer up. It may not: a save
+    // question may be showing, or the person may have closed the offer. The
+    // frame that asked then keeps its own in-field button.
+    const answer = await browser.tabs.sendMessage(
       sender.tab.id,
       { type: 'AUTOFILL_OFFER', kind: 'card', items, locked: !res.success },
       { frameId: 0 }
     );
-    return { success: true, shown: true };
+    return { success: true, shown: Boolean(answer?.shown) };
   } catch {
     return { success: false };
   }

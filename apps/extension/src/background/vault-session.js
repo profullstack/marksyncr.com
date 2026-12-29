@@ -180,6 +180,8 @@ export async function setupVault(password) {
   }
 
   await setSessionKey(userKey);
+  // Any "no vault" remembered from before this moment is now wrong.
+  await rememberVaultExists(true);
   await ensureSyncKey().catch(() => {});
   return { success: true, unlocked: true, recoveryKey };
 }
@@ -257,15 +259,27 @@ export async function changeMasterPassword(currentPassword, newPassword) {
 
 /** How long an answer to "does this account have a vault" is trusted. */
 const EXISTS_CACHE_MS = 5 * 60 * 1000;
+/** How long before asking again after the question could not be answered. */
+const EXISTS_RETRY_MS = 60 * 1000;
 const EXISTS_KEY = 'vault-exists';
+
+async function rememberVaultExists(exists, ttl = EXISTS_CACHE_MS) {
+  try {
+    await browser.storage.session?.set({ [EXISTS_KEY]: { at: Date.now(), exists, ttl } });
+  } catch {
+    /* not cached; asked again next time */
+  }
+}
 
 /**
  * Whether this account has a vault, without requiring it to be unlocked.
  *
- * Asked when a login is submitted while the vault is locked, to decide whether
- * offering to save it means anything. The answer is kept in session storage
- * for a few minutes so that is not one request per sign-in. A signed-out or
- * offline browser gets `false`: there is nowhere to save to.
+ * Asked when the vault is locked and something would otherwise be offered: a
+ * login to save, or "unlock to fill". A browser that only syncs bookmarks has
+ * no vault and is "locked" forever, and must not be shown either. The answer
+ * is kept in session storage for a few minutes so this is not one request per
+ * sign-in page. A signed-out or offline browser gets `false`, remembered for a
+ * minute: there is nowhere to save to, and no reason to ask on every field.
  * @returns {Promise<boolean>}
  */
 export async function vaultExists() {
@@ -273,18 +287,15 @@ export async function vaultExists() {
   try {
     const stored = await browser.storage.session?.get(EXISTS_KEY);
     const cached = stored?.[EXISTS_KEY];
-    if (cached && Date.now() - cached.at < EXISTS_CACHE_MS) return Boolean(cached.exists);
+    if (cached && Date.now() - cached.at < (cached.ttl || EXISTS_CACHE_MS)) {
+      return Boolean(cached.exists);
+    }
   } catch {
     /* fall through to asking */
   }
   const meta = await fetchVaultMeta().catch(() => null);
   const exists = Boolean(meta?.exists);
-  try {
-    // A failed request is not cached: it says nothing about the account.
-    if (meta) await browser.storage.session?.set({ [EXISTS_KEY]: { at: Date.now(), exists } });
-  } catch {
-    /* not cached; asked again next time */
-  }
+  await rememberVaultExists(exists, meta ? EXISTS_CACHE_MS : EXISTS_RETRY_MS);
   return exists;
 }
 

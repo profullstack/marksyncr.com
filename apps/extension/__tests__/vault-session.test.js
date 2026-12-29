@@ -584,3 +584,57 @@ describe('recovery', () => {
     expect(res.success).toBe(false);
   }, 30_000);
 });
+
+describe('whether there is a vault at all', () => {
+  // A browser that only syncs bookmarks has no vault and no session key, which
+  // looks exactly like "locked". This is what tells them apart, so that a
+  // sign-in page is not told to offer "unlock your vault" to someone who never
+  // made one.
+  const api = async () => import('../src/lib/vault-api.js');
+
+  it('is false with no vault, and asks the server once, not on every field', async () => {
+    const mod = await loadModule();
+    const { fetchVaultMeta } = await api();
+    fetchVaultMeta.mockClear();
+    expect(await mod.vaultExists()).toBe(false);
+    expect(await mod.vaultExists()).toBe(false);
+    expect(await mod.vaultExists()).toBe(false);
+    expect(fetchVaultMeta).toHaveBeenCalledTimes(1);
+  });
+
+  it('is true for a locked vault', async () => {
+    const mod = await loadModule();
+    await mod.setupVault(PASSWORD);
+    await mod.lockVault();
+    expect(await mod.vaultExists()).toBe(true);
+  }, 30_000);
+
+  it('turns true the moment a vault is made, whatever was remembered before', async () => {
+    const mod = await loadModule();
+    expect(await mod.vaultExists()).toBe(false);
+    await mod.setupVault(PASSWORD);
+    await mod.lockVault();
+    expect(await mod.vaultExists()).toBe(true);
+  }, 30_000);
+
+  it('is false when the server cannot be asked, and tries again after a minute', async () => {
+    const mod = await loadModule();
+    const { fetchVaultMeta } = await api();
+    serverRef.meta = { anything: true };
+    fetchVaultMeta.mockClear();
+    fetchVaultMeta.mockResolvedValueOnce(null);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
+      expect(await mod.vaultExists()).toBe(false);
+      // Signed out or offline: not asked again on the next field.
+      expect(await mod.vaultExists()).toBe(false);
+      expect(fetchVaultMeta).toHaveBeenCalledTimes(1);
+      vi.setSystemTime(new Date('2026-01-01T00:01:01Z'));
+      expect(await mod.vaultExists()).toBe(true);
+      expect(fetchVaultMeta).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
