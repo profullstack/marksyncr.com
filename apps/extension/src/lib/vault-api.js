@@ -45,7 +45,8 @@ export async function saveVaultMeta(meta) {
 /**
  * List encrypted item rows.
  * @param {{ trash?: boolean, since?: string }} [options]
- * @returns {Promise<Object[]>}
+ * @returns {Promise<Object[]>} every row
+ * @throws when any page could not be loaded
  */
 export async function fetchVaultItems({ trash = false, since } = {}) {
   // The server caps one response at MAX_PAGE_SIZE (1000) and always has, so a
@@ -53,35 +54,48 @@ export async function fetchVaultItems({ trash = false, since } = {}) {
   // were stored and simply never listed. Page until a short response says the
   // end has been reached.
   const PAGE = 1000;
-  const all = [];
+  // Pages asked for at once after the first. One at a time, a vault of nine
+  // thousand items was nine round trips end to end.
+  const AT_ONCE = 3;
 
-  try {
-    for (let offset = 0; ; offset += PAGE) {
-      const params = new URLSearchParams();
-      if (trash) params.set('trash', '1');
-      if (since) params.set('since', since);
-      params.set('limit', String(PAGE));
-      if (offset) params.set('offset', String(offset));
+  const fetchPage = async (offset) => {
+    const params = new URLSearchParams();
+    if (trash) params.set('trash', '1');
+    if (since) params.set('since', since);
+    params.set('limit', String(PAGE));
+    if (offset) params.set('offset', String(offset));
 
-      const response = await apiRequest(`/api/vault/items?${params.toString()}`, {
-        method: 'GET',
-      });
-      if (!response.ok) return all;
-      const data = await response.json();
-      const page = data.items || [];
-      all.push(...page);
-
-      // Short page means the end. A full page from a server that does not yet
-      // understand `offset` would repeat itself forever, so stop unless the
-      // response actually advanced past what we already hold.
-      if (page.length < PAGE) break;
-      if (!data.paged) break;
+    // A page that did not arrive throws. It used to end the list there, so an
+    // expired session or a server restarting looked like an empty vault.
+    let response;
+    try {
+      response = await apiRequest(`/api/vault/items?${params.toString()}`, { method: 'GET' });
+    } catch (err) {
+      console.error('[MarkSyncr] Vault items fetch failed:', err?.message);
+      throw new Error('Could not reach MarkSyncr. Check your connection.');
     }
-    return all;
-  } catch (err) {
-    console.error('[MarkSyncr] Vault items fetch failed:', err?.message);
-    return all;
+    if (response.status === 401) throw new Error('You are signed out. Sign in to MarkSyncr again.');
+    if (!response.ok) throw new Error(`MarkSyncr could not load your vault (${response.status}).`);
+    return response.json();
+  };
+
+  const byId = new Map();
+  const add = (page) => page.forEach((row) => byId.set(row.id, row));
+
+  const first = await fetchPage(0);
+  add(first.items || []);
+  // Short page means the end. A full page from a server that does not yet
+  // understand `offset` would repeat itself forever, so stop unless the
+  // response says it pages.
+  let more = (first.items || []).length >= PAGE && Boolean(first.paged);
+  for (let offset = PAGE; more; offset += PAGE * AT_ONCE) {
+    const pages = await Promise.all(
+      Array.from({ length: AT_ONCE }, (_, i) => fetchPage(offset + i * PAGE))
+    );
+    pages.forEach((page) => add(page.items || []));
+    more = pages.every((page) => (page.items || []).length >= PAGE);
   }
+  return [...byId.values()];
 }
 
 /**

@@ -1238,6 +1238,68 @@ try {
     }
   );
 
+  await scenario('A vault that is slow or unreachable is not an empty one', async () => {
+    const popupUrl = `chrome-extension://${EXTENSION_ID}/popup/index.html`;
+    const shows = (page, text) =>
+      page.eval(`document.body.innerText.includes(${JSON.stringify(text)})`);
+    /** Lock and unlock, which also drops whatever the background had loaded. */
+    const reopen = async () => {
+      await tell({ type: 'VAULT_LOCK' });
+      await tell({ type: 'VAULT_UNLOCK', payload: { password: MASTER } });
+    };
+
+    // Longer than the question waits for the vault.
+    server.state.itemsDelayMs = 7000;
+    await reopen();
+    const page = await Page.open(cdp, 'https://slow.example.test/login');
+    await page.fill('#user', 'slow@example.com');
+    await page.fill('#pass', 'slow-password');
+    const landed = page.loaded();
+    await page.click('#go');
+    await landed;
+    const bar = await barOf(page);
+    check(
+      'asks to save although the vault has not loaded',
+      bar.title === 'Save this login to MarkSyncr?',
+      bar.title
+    );
+    await act(page, 'Save');
+    await until(async () => ((await page.ui()).bar?.status || '') === 'Login saved to MarkSyncr', {
+      what: 'the save',
+      timeout: 20000,
+    });
+    await page.close();
+
+    await reopen();
+    const popup = await Page.open(cdp, popupUrl);
+    await popup.clickText('button', 'Vault');
+    await until(() => shows(popup, 'Loading'), { what: 'the loading message' });
+    let saidEmpty = false;
+    await until(
+      async () => {
+        saidEmpty = saidEmpty || (await shows(popup, 'Your vault is empty'));
+        return shows(popup, 'slow.example.test');
+      },
+      { what: 'the items', timeout: 20000 }
+    );
+    check('the popup never calls a loading vault empty', !saidEmpty);
+    await popup.close();
+
+    server.state.itemsDelayMs = 0;
+    server.state.failItemsWith = 502;
+    await reopen();
+    const failing = await Page.open(cdp, popupUrl);
+    await failing.clickText('button', 'Vault');
+    await until(() => shows(failing, 'could not load your vault'), { what: 'the error' });
+    check('a failed load says so, and not "empty"', !(await shows(failing, 'vault is empty')));
+    await shot(failing, 'vault-could-not-load');
+    server.state.failItemsWith = null;
+    await failing.clickText('button', 'Try again');
+    await until(() => shows(failing, 'slow.example.test'), { what: 'the items after a retry' });
+    check('trying again brings the items back', true);
+    await failing.close();
+  });
+
   await scenario('Turning the asking off turns it off', async () => {
     await tell({
       type: 'AUTOFILL_SET_PREFS',

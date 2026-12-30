@@ -10,7 +10,9 @@
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-const { fetchRef } = vi.hoisted(() => ({ fetchRef: { calls: [], pages: [], paged: true } }));
+const { fetchRef } = vi.hoisted(() => ({
+  fetchRef: { calls: [], pages: [], paged: true, fail: null },
+}));
 
 vi.mock('../src/lib/api.js', () => ({
   apiRequest: vi.fn(async (path) => {
@@ -18,6 +20,9 @@ vi.mock('../src/lib/api.js', () => ({
     const url = new URL(path, 'https://example.test');
     const offset = Number(url.searchParams.get('offset') || 0);
     const limit = Number(url.searchParams.get('limit') || 1000);
+    if (fetchRef.fail?.offset === offset) {
+      return { ok: false, status: fetchRef.fail.status, json: async () => ({}) };
+    }
     const items = fetchRef.pages.slice(offset, offset + limit);
     return {
       ok: true,
@@ -32,6 +37,7 @@ const load = async () => import('../src/lib/vault-api.js');
 beforeEach(() => {
   fetchRef.calls = [];
   fetchRef.paged = true;
+  fetchRef.fail = null;
   vi.resetModules();
 });
 
@@ -68,5 +74,17 @@ describe('fetchVaultItems paging', () => {
 
     expect(items).toHaveLength(1000);
     expect(fetchRef.calls).toHaveLength(1);
+  });
+
+  it('throws when any page fails, rather than returning a short or empty list', async () => {
+    fetchRef.pages = Array.from({ length: 3122 }, (_, i) => ({ id: `id-${i}` }));
+    const { fetchVaultItems } = await load();
+
+    fetchRef.fail = { offset: 0, status: 502 };
+    await expect(fetchVaultItems()).rejects.toThrow(/502/);
+    fetchRef.fail = { offset: 2000, status: 500 };
+    await expect(fetchVaultItems()).rejects.toThrow(/500/);
+    fetchRef.fail = { offset: 0, status: 401 };
+    await expect(fetchVaultItems()).rejects.toThrow(/signed out/);
   });
 });

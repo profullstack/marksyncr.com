@@ -18,6 +18,8 @@ import {
   setupVault,
   unlock as unlockVaultSession,
   lockVault,
+  onVaultLockAlarm,
+  getUnlockedItems,
   recoverVault,
   changeMasterPassword,
   listItems as listVaultItems,
@@ -3600,7 +3602,8 @@ browser.runtime.onMessage.addListener((message, sender) => {
   console.log('[MarkSyncr] Received message:', message.type);
 
   // Autofill messages carry their own sender checks (see ./autofill.js).
-  const autofill = handleAutofillMessage(message, sender) || handleAutofillSaveMessage(message, sender);
+  const autofill =
+    handleAutofillMessage(message, sender) || handleAutofillSaveMessage(message, sender);
   if (autofill) return autofill;
 
   switch (message.type) {
@@ -3706,7 +3709,7 @@ browser.runtime.onMessage.addListener((message, sender) => {
       return changeMasterPassword(message.payload?.currentPassword, message.payload?.newPassword);
 
     case 'VAULT_LIST':
-      return listVaultItems({ trash: Boolean(message.payload?.trash) });
+      return message.payload?.trash ? listVaultItems({ trash: true }) : getUnlockedItems();
 
     case 'VAULT_SAVE_ITEM': {
       const { type, fields, existing } = message.payload || {};
@@ -3852,7 +3855,7 @@ browser.alarms.onAlarm.addListener(async (alarm) => {
 
   if (isVaultLockAlarm(alarm.name)) {
     console.log('[MarkSyncr] ⏰ Vault auto-lock triggered');
-    await lockVault();
+    await onVaultLockAlarm();
     return;
   }
 

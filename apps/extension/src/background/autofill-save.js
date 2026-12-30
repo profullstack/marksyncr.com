@@ -68,7 +68,7 @@ const CARD_NAVIGATION_MS = 2 * 60 * 1000;
 /** A part that arrives this soon after a submit was typed before it. */
 const LATE_PART_MS = 1500;
 /** How long a vault read or write may take before the question gives up on it. */
-const VAULT_TIMEOUT_MS = 20_000;
+const VAULT_TIMEOUT_MS = 60_000;
 
 /**
  * Delays, exported so the tests do not have to wait.
@@ -88,6 +88,12 @@ export const timing = {
    * another frame and can arrive just after the submit does.
    */
   cardSettleMs: 400,
+  /**
+   * How long a save question waits for the vault before it is asked anyway.
+   * A large vault or a slow connection takes longer than anyone stays on the
+   * page they signed in from.
+   */
+  askWithoutVaultMs: 3000,
 };
 
 /** The choice that means "do not update any of these, save a new login". */
@@ -118,16 +124,23 @@ function exclusive(task) {
  * while one is in flight, so a request that hangs would otherwise hold up
  * every tab's question, not just its own.
  */
-function withTimeout(promise, fallback) {
+function withTimeout(promise, fallback, ms = VAULT_TIMEOUT_MS) {
   let timer;
   const timeout = new Promise((resolve) => {
-    timer = setTimeout(() => resolve(fallback), VAULT_TIMEOUT_MS);
+    timer = setTimeout(() => resolve(fallback), ms);
   });
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
 const unlockedItems = () =>
   withTimeout(getUnlockedItems(), { success: false, error: 'The vault did not answer in time' });
+/** The items if they come quickly, for deciding whether to ask at all. */
+const itemsToAsk = () =>
+  withTimeout(
+    getUnlockedItems().catch((err) => ({ success: false, error: err?.message })),
+    { success: false, error: 'The vault is still loading' },
+    timing.askWithoutVaultMs
+  );
 const hasVault = () => withTimeout(vaultExists(), false);
 const save = (item) =>
   withTimeout(saveItem(item), {
@@ -423,6 +436,7 @@ export async function onCaptureLogin(payload, sender) {
   const site = registrableDomain(page.host);
   const origin = new URL(url).origin;
   let withdrawn = null;
+  let unchecked = null;
 
   const prompted = await exclusive(async () => {
     const all = await readAll();
@@ -449,7 +463,7 @@ export async function onCaptureLogin(payload, sender) {
         : '';
     const captured = { username: username || remembered, password, kind };
 
-    const vault = await unlockedItems();
+    const vault = await itemsToAsk();
     let prompt = null;
     if (vault.success) {
       const decision = evaluateLogin(vault.items, url, captured);
@@ -467,6 +481,18 @@ export async function onCaptureLogin(payload, sender) {
         items: [],
         locked: true,
       });
+    } else if (!vault.locked) {
+      // Open, but its items are not here: still loading, or they could not be
+      // fetched. Saying nothing loses the password, so ask, and correct the
+      // question once the items arrive.
+      prompt = buildLoginPrompt({
+        tabId,
+        url,
+        captured,
+        decision: { action: 'save' },
+        items: [],
+      });
+      unchecked = prompt.id;
     }
 
     if (prompt) {
@@ -496,7 +522,34 @@ export async function onCaptureLogin(payload, sender) {
 
   if (withdrawn) clearOnPage(tabId, withdrawn);
   if (prompted) schedulePush(tabId);
+  if (unchecked) recheckLoginPrompt(tabId, unchecked).catch(() => {});
   return { success: true, prompted };
+}
+
+/**
+ * Correct a login question that was asked before the vault had loaded: take it
+ * back when the login is already saved, or turn it into an update.
+ */
+async function recheckLoginPrompt(tabId, id) {
+  const vault = await unlockedItems();
+  if (!vault.success) return;
+  const outcome = await exclusive(async () => {
+    const all = await readAll();
+    const prompt = livePrompts(all[tabId]).find((p) => p.id === id);
+    if (!prompt) return null;
+    const decision = evaluateLogin(vault.items, prompt.pageUrl, prompt.login);
+    if (decision.action === 'save') return null;
+    if (decision.action === 'none') {
+      dropPrompt(all[tabId], id);
+    } else {
+      prompt.mode = 'update';
+      prompt.choices = loginChoices(decision, vault.items);
+    }
+    await writeAll(all);
+    return decision.action;
+  });
+  if (outcome === 'none') clearOnPage(tabId, id);
+  if (outcome === 'update') await pushPrompt(tabId);
 }
 
 /* -------------------------------------------------------------------- cards */
@@ -569,7 +622,7 @@ async function promptForCard(tabId, state) {
   if (!isCompleteCard(card)) return false;
   const host = parseUrl(draft.topUrl)?.host || '';
 
-  const vault = await unlockedItems();
+  const vault = await itemsToAsk();
   let prompt = null;
   if (vault.success) {
     const decision = evaluateCard(vault.items, card);
@@ -579,6 +632,9 @@ async function promptForCard(tabId, state) {
     }
   } else if (vault.locked && (await hasVault())) {
     prompt = buildCardPrompt({ tabId, host, card, mode: 'save', locked: true });
+  } else if (!vault.locked) {
+    // Not loaded: ask. Whether it is already saved is worked out on Save.
+    prompt = buildCardPrompt({ tabId, host, card, mode: 'save' });
   }
 
   // The draft is spent either way: asked about, or already in the vault.

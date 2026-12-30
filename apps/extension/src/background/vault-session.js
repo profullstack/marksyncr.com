@@ -53,9 +53,14 @@ const SESSION_KEY = 'vault-user-key';
 const PREFS_KEY = 'vault-prefs';
 const LOCK_ALARM_NAME = 'marksyncr-vault-autolock';
 
-/** Auto-lock choices offered in the UI, in minutes. 0 means "never". */
+/** Auto-lock choices, in minutes. 0 means "not until the browser closes". */
 export const LOCK_TIMEOUT_OPTIONS = [1, 5, 15, 30, 60, 0];
-const DEFAULT_LOCK_MINUTES = 15;
+/**
+ * Stay unlocked until the browser closes. The key is in session storage, which
+ * the browser empties on exit, so closing it is what locks the vault. The Lock
+ * button and signing out still lock it straight away.
+ */
+const DEFAULT_LOCK_MINUTES = 0;
 
 /**
  * Session storage is memory-only but still shared across extension contexts, so
@@ -118,6 +123,16 @@ async function scheduleAutoLock() {
 /** True when the alarm belongs to this module. */
 export function isVaultLockAlarm(alarmName) {
   return alarmName === LOCK_ALARM_NAME;
+}
+
+/**
+ * The auto-lock alarm fired. An alarm set by an older version, which locked
+ * after 15 minutes, outlives the update; it must not lock a vault that is now
+ * meant to stay open.
+ */
+export async function onVaultLockAlarm() {
+  const { lockMinutes } = await getVaultPrefs();
+  if (lockMinutes > 0) await lockVault();
 }
 
 /** Forget the key. Called by the alarm, by sign-out, and by the Lock button. */
@@ -306,7 +321,6 @@ async function requireKey() {
   return key;
 }
 
-
 /* ---------- decrypted item cache, for autofill ----------
    Autofill asks for matches every time a login or payment field is focused,
    and listing means fetching and decrypting the whole vault. The decrypted
@@ -316,17 +330,26 @@ async function requireKey() {
    and on every write so a fill never uses a stale or deleted item. */
 
 const ITEM_CACHE_MS = 2 * 60 * 1000;
-/** @type {{ at: number, items: Object[] }|null} */
+/** @type {{ at: number, items: Object[], failed: Object[] }|null} */
 let itemCache = null;
+/**
+ * The load in progress, shared by everyone who asks meanwhile. A large vault
+ * takes seconds, and the popup, the field menu and the save question all want
+ * it at the same moment.
+ * @type {Promise<Object>|null}
+ */
+let itemLoad = null;
 
 /** Forget the cached items. Called on lock and after every vault write. */
 export function invalidateItemCache() {
   itemCache = null;
+  // A load that started before this moment may hold what was just changed.
+  itemLoad = null;
 }
 
 /**
  * The decrypted, non-trashed items, from cache when fresh.
- * @returns {Promise<{ success: boolean, items?: Object[], locked?: boolean, error?: string }>}
+ * @returns {Promise<{ success: boolean, items?: Object[], failed?: Object[], unlocked?: boolean, locked?: boolean, error?: string }>}
  */
 export async function getUnlockedItems() {
   const key = await getSessionKey();
@@ -335,10 +358,21 @@ export async function getUnlockedItems() {
     return { success: false, locked: true, error: 'Vault is locked' };
   }
   if (itemCache && Date.now() - itemCache.at < ITEM_CACHE_MS) {
-    return { success: true, items: itemCache.items };
+    return { success: true, items: itemCache.items, failed: itemCache.failed, unlocked: true };
   }
-  const res = await listItems({ trash: false });
-  return res.success ? { success: true, items: res.items } : res;
+  if (!itemLoad) {
+    const load = listItems({ trash: false }).then((res) => {
+      // Only the load that is still current may fill the cache: one that was
+      // overtaken by a lock or a write is answered, and then forgotten.
+      if (itemLoad === load) {
+        itemLoad = null;
+        if (res.success) itemCache = { at: Date.now(), items: res.items, failed: res.failed };
+      }
+      return res;
+    });
+    itemLoad = load;
+  }
+  return itemLoad;
 }
 
 /**
@@ -364,7 +398,6 @@ export async function listItems({ trash = false } = {}) {
       deletedAt: byId.get(item.id)?.deleted_at ?? null,
     }));
 
-    if (!trash) itemCache = { at: Date.now(), items: withMeta };
     return { success: true, items: withMeta, failed, unlocked: true };
   } catch (err) {
     if (err.message === 'LOCKED') return { success: false, locked: true, error: 'Vault is locked' };
@@ -432,7 +465,10 @@ export function buildItem(type, fields, existing) {
   // sends the password along.
   const nextPassword = fields[type]?.password;
   if (type === 'login' && typeof nextPassword === 'string') {
-    const recorded = recordPasswordChange({ ...merged, login: { ...existing.login } }, nextPassword);
+    const recorded = recordPasswordChange(
+      { ...merged, login: { ...existing.login } },
+      nextPassword
+    );
     return { ...recorded, login: { ...merged.login, password: nextPassword } };
   }
   return merged;

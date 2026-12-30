@@ -191,6 +191,10 @@ export async function startServer() {
     frames: {},
     requests: [],
     failNextUpdateWith: null,
+    /** Milliseconds to hold every list of items back, or 0. */
+    itemsDelayMs: 0,
+    /** Status to answer every list of items with, or null for the items. */
+    failItemsWith: null,
   };
 
   const json = (res, status, body) => {
@@ -250,9 +254,15 @@ export async function startServer() {
 
       if (path === '/api/vault/items') {
         if (req.method === 'GET') {
+          // A vault that is slow to arrive, or a server that is restarting.
+          if (state.itemsDelayMs) await new Promise((r) => setTimeout(r, state.itemsDelayMs));
+          if (state.failItemsWith) return json(res, state.failItemsWith, { error: 'forced' });
           const trash = url.searchParams.get('trash') === '1';
+          const offset = Number(url.searchParams.get('offset')) || 0;
+          const limit = Number(url.searchParams.get('limit')) || 1000;
           const rows = [...state.items.values()].filter((row) => Boolean(row.deleted_at) === trash);
-          return json(res, 200, { items: rows.map(publicRow), paged: true });
+          const page = rows.slice(offset, offset + limit);
+          return json(res, 200, { items: page.map(publicRow), paged: true });
         }
         const incoming = Array.isArray(body?.items) ? body.items : [body];
         for (const row of incoming) {
