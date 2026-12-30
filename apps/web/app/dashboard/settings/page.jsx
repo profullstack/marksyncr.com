@@ -1,5 +1,6 @@
 import { redirect } from 'next/navigation';
 import { getUser } from '@/lib/supabase/server';
+import ChangePassword from './change-password';
 import DeleteAccountSection from './delete-account';
 import ProfileCard from './profile-card';
 import RedeemCode from './redeem-code';
@@ -48,6 +49,12 @@ export default async function SettingsPage() {
         <section className="bg-white rounded-lg border border-slate-200 p-6">
           <h2 className="text-lg font-semibold text-slate-900 mb-4">Profile</h2>
           <ProfileCard />
+        </section>
+
+        {/* Password */}
+        <section id="password" className="bg-white rounded-lg border border-slate-200 p-6">
+          <h2 className="text-lg font-semibold text-slate-900 mb-4">Password</h2>
+          <ChangePassword email={user.email} />
         </section>
 
         <CoinpayIdentity />

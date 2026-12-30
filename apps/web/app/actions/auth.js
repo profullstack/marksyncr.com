@@ -1,6 +1,6 @@
 'use server';
 
-import { createClient } from '../../lib/supabase/server';
+import { createAdminClient, createClient, createFreshClient } from '../../lib/supabase/server';
 import { redirect } from 'next/navigation';
 import { headers, cookies } from 'next/headers';
 import { validateProfile, saveSignupProfile } from '@profullstack/profile';
@@ -264,4 +264,80 @@ export async function updatePassword(formData) {
   }
 
   redirect('/dashboard');
+}
+
+const MIN_PASSWORD_LENGTH = 8;
+
+/**
+ * Change the password of the signed-in user, from the settings page.
+ *
+ * The current password is checked first, so an unattended browser is not enough
+ * to take over the account. The auth server ends every other web session when the
+ * password changes. Browser extensions hold their own long-lived token that
+ * survives it, so those are revoked only when `sign_out_extensions` is ticked.
+ * @param {FormData} formData
+ */
+export async function changePassword(formData) {
+  const current = formData.get('current_password');
+  const next = formData.get('new_password');
+
+  if (typeof current !== 'string' || typeof next !== 'string' || !current || !next) {
+    return { error: 'Enter your current password and a new one.' };
+  }
+  if (next.length < MIN_PASSWORD_LENGTH) {
+    return { error: `Password must be at least ${MIN_PASSWORD_LENGTH} characters` };
+  }
+  if (next !== formData.get('confirm_password')) {
+    return { error: 'Passwords do not match' };
+  }
+  if (next === current) {
+    return { error: 'The new password must be different from the current one.' };
+  }
+
+  const supabase = await createClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user?.email) {
+    return { error: 'Please sign in again.' };
+  }
+
+  // A fresh client, so this check never replaces the browser's own session.
+  const verifier = createFreshClient();
+  const { error: verifyError } = await verifier.auth.signInWithPassword({
+    email: user.email,
+    password: current,
+  });
+  if (verifyError) {
+    return {
+      error:
+        verifyError.code === 'invalid_credentials'
+          ? 'Your current password is not correct.'
+          : verifyError.message,
+    };
+  }
+
+  const { error } = await supabase.auth.updateUser({ password: next });
+  // Drop the session the check opened (already gone if the update succeeded).
+  await verifier.auth.signOut({ scope: 'local' }).catch(() => {});
+  if (error) {
+    return { error: error.message };
+  }
+
+  if (formData.get('sign_out_extensions')) {
+    const { error: revokeError } = await createAdminClient()
+      .from('extension_sessions')
+      .update({ revoked_at: new Date().toISOString(), revoked_reason: 'Password changed' })
+      .eq('user_id', user.id)
+      .is('revoked_at', null);
+    if (revokeError) {
+      console.error('[settings] extension sign-out failed', revokeError.message);
+      return {
+        success: true,
+        warning: 'Your password was changed, but the browser extensions could not be signed out.',
+      };
+    }
+  }
+
+  return { success: true };
 }
