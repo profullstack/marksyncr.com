@@ -1,7 +1,7 @@
 # Checks and store submissions on c0mpute (`c0mpute ci`), for when GitHub
 # Actions will not start a job.
 #
-#   c0mpute ci run --job check                       # lint, tests, build
+#   c0mpute ci run --job check --ref HEAD            # lint, tests, build, audit, of a pushed commit
 #   c0mpute ci run --job check --ref HEAD --github-status
 #   c0mpute ci run --job publish -e RELEASE_TAG=v1.2.3 -e CHROME_CLIENT_ID=... (see scripts/publish-stores.sh)
 #
@@ -13,18 +13,32 @@
 image = "node:22"
 timeout_secs = 2400
 
-# What scripts/ci-local.sh checks, minus the parts that need this checkout's
-# git history or a browser.
+# What scripts/ci-local.sh checks, minus the parts that need a browser.
+#
+# `checkout = false`: the job fetches the commit from GitHub instead of having
+# the tree sent to it, because a builder on a slow link cannot pull the tree
+# from the machine that starts the job. So the commit has to be pushed first.
+# Which commit: CHECK_REF if passed (`-e CHECK_REF=<sha, branch or tag>`), else
+# the commit `ci run --ref` or `ci watch` names, else master. Uncommitted
+# changes are never part of it.
 [ci.jobs.check]
-run = [
-  "npm install -g --silent \"bun@$(node -p 'require(\"./package.json\").packageManager.split(\"@\")[1]')\"",
-  "bun install --frozen-lockfile",
-  "bun run lint",
-  "cd packages/vault && bunx vitest run",
-  "cd apps/extension && bunx vitest run",
-  "cd apps/extension && node scripts/build.js all",
-  "bun audit --audit-level=critical",
-]
+checkout = false
+run = """
+set -eu
+ref="${CHECK_REF:-${C0MPUTE_SHA:-master}}"
+git init -q /src && cd /src
+git remote add origin https://github.com/profullstack/marksyncr.com
+git fetch -q --depth 1 origin "$ref"
+git checkout -q FETCH_HEAD
+echo "checking $(git rev-parse HEAD)"
+npm install -g --silent "bun@$(node -p 'require("./package.json").packageManager.split("@")[1]')"
+bun install --frozen-lockfile
+bun run lint
+(cd packages/vault && bunx vitest run)
+(cd apps/extension && bunx vitest run)
+(cd apps/extension && node scripts/build.js all)
+bun audit --audit-level=critical
+"""
 
 # Submit a released version to the Chrome Web Store, Firefox Add-ons and Edge
 # Add-ons. Does nothing unless RELEASE_TAG is passed, so a plain `ci run` can
