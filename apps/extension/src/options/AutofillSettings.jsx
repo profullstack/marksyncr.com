@@ -4,7 +4,7 @@ import React, { useCallback, useEffect, useState } from 'react';
  * Autofill and save-prompt settings, and the sites the person chose never to
  * be asked about.
  *
- * The switches are the same four the popup shows. The lists live here because
+ * The switches are the same ones the popup shows. The lists live here because
  * they need room: "Never for this site" is pressed in passing on a page, and
  * the only way back is somewhere to see and undo it.
  */
@@ -43,6 +43,21 @@ export const SWITCHES = [
     label: 'Ask to save cards used at checkout',
     hint: 'Only on secure (https) pages, and only after you pay.',
   },
+  {
+    key: 'passkeys',
+    label: 'Save passkeys, and sign in with them',
+    hint: 'When a site offers a passkey, MarkSyncr asks first. Turn this off to leave passkeys to the browser or another password manager.',
+  },
+  {
+    key: 'badge',
+    label: 'Show how many logins a site has on the toolbar button',
+    hint: 'On sites with none, the button shows what the Shield blocked, as before.',
+  },
+  {
+    key: 'fillOnLoad',
+    label: 'Fill sign-in forms as soon as a page opens',
+    hint: 'Off by default. It hands the password to the page without asking, including a page that has been tampered with.',
+  },
 ];
 
 const LISTS = [
@@ -70,7 +85,7 @@ export function AutofillSettings() {
       sendMessage({ type: 'AUTOFILL_GET_NEVER' }),
     ]);
     if (p?.success)
-      setPrefs(Object.fromEntries(SWITCHES.map(({ key }) => [key, p[key] !== false])));
+      setPrefs(Object.fromEntries(SWITCHES.map(({ key }) => [key, Boolean(p[key])])));
     if (n?.success) setNever({ logins: n.logins || [], cards: n.cards || [] });
   }, []);
 
@@ -124,7 +139,8 @@ export function AutofillSettings() {
         ))}
         <p className="text-sm text-slate-500">
           Ctrl+Shift+L (⌘+Shift+L on Mac) fills the login for the current site. A login is only
-          offered on the site it was saved for, and nothing is filled until you pick it.
+          offered on the site it was saved for, and nothing is filled until you pick it unless you
+          turn that on above.
         </p>
       </div>
 

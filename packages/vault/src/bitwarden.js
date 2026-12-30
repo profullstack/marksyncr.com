@@ -11,6 +11,7 @@
  * a CSV export" and there was nothing a person could do about it in the UI.
  */
 import { createItem, MAX_HISTORY_ENTRIES } from './items.js';
+import { normalizePasskey } from './passkey.js';
 import {
   isBitwardenProtectedExport,
   isBitwardenAccountExport,
@@ -151,16 +152,18 @@ function emptySummary() {
   return {
     total: 0,
     byType: { login: 0, card: 0, identity: 0, note: 0, key: 0 },
-    /** Items that sat in a Bitwarden folder or collection, which is not carried. */
+    /** Items that sat in a Bitwarden folder or collection. Its name is kept. */
     inFolders: 0,
     folderCount: 0,
-    /** Logins holding a passkey. The login is imported; the passkey cannot be. */
+    /** Logins that came with a passkey this vault can use. */
     passkeys: 0,
+    /** Logins whose passkey could not be read (damaged, or an unknown key type). */
+    passkeysSkipped: 0,
     /** Items with file attachments, which a JSON export never contains. */
     attachments: 0,
     customFields: 0,
     totp: 0,
-    /** Items Bitwarden re-asked the master password for. Carried, not enforced. */
+    /** Items that ask for the master password again before being shown or filled. */
     reprompt: 0,
   };
 }
@@ -173,9 +176,9 @@ function emptySummary() {
  * password and leave a vault full of entries that never decrypt. Use
  * {@link parseBitwardenExport} to open a password-protected one.
  *
- * Folders are deliberately not carried. The vault stores items only, so a
- * folderId here would point at a folder that was never created; `summary`
- * says how many items that affected so the page can tell the person.
+ * A folder is carried as its name, on the item. The vault stores items only,
+ * so there is no folder row for an id to point at. An item in an organisation
+ * can sit in several collections; it takes the first.
  *
  * @param {string} text
  * @returns {{ source: string|null, items: Array, folders: Array,
@@ -226,6 +229,7 @@ function parseBitwardenObject(parsed) {
       ? parsed.collections
       : [];
   const usedGroups = new Set();
+  const groupNames = new Map(groups.map((group) => [str(group?.id), str(group?.name).trim()]));
 
   parsed.items.forEach((raw, index) => {
     const row = index + 1;
@@ -255,10 +259,14 @@ function parseBitwardenObject(parsed) {
     if (updatedAt) common.updatedAt = updatedAt;
     if (fields.length > 0) common.fields = fields;
     // Bitwarden's "ask for the master password again before showing this".
-    // Nothing here enforces it yet, but it is the person's own marking of what
-    // is sensitive, so it is carried rather than dropped, and counted so the
-    // import can say it is not enforced.
     if (Number(raw.reprompt) === 1) common.reprompt = 1;
+
+    const groupIds = [
+      str(raw.folderId),
+      ...(Array.isArray(raw.collectionIds) ? raw.collectionIds.map(str) : []),
+    ].filter(Boolean);
+    const folder = groupIds.map((groupId) => groupNames.get(groupId)).find(Boolean);
+    if (folder) common.folder = folder;
 
     const type = Number(raw.type);
     try {
@@ -325,6 +333,8 @@ function parseBitwardenObject(parsed) {
         const login = raw.login || {};
         const uris = bitwardenUris(login.uris);
         const history = bitwardenHistory(raw.passwordHistory, updatedAt || createdAt);
+        const rawPasskeys = Array.isArray(login.fido2Credentials) ? login.fido2Credentials : [];
+        const passkeys = rawPasskeys.map(normalizePasskey).filter(Boolean);
         item = createItem('login', {
           ...common,
           name: common.name || hostOf(uris[0]?.uri || ''),
@@ -334,11 +344,11 @@ function parseBitwardenObject(parsed) {
             password: str(login.password),
             totp: str(login.totp),
             uris,
+            ...(passkeys.length > 0 ? { fido2Credentials: passkeys } : {}),
           },
         });
-        if (Array.isArray(login.fido2Credentials) && login.fido2Credentials.length > 0) {
-          summary.passkeys += 1;
-        }
+        if (passkeys.length > 0) summary.passkeys += 1;
+        if (passkeys.length < rawPasskeys.length) summary.passkeysSkipped += 1;
         if (item.login.totp) summary.totp += 1;
       } else {
         skipped.push({ row, reason: `Unknown Bitwarden item type ${str(raw.type)}` });
@@ -353,10 +363,6 @@ function parseBitwardenObject(parsed) {
       summary.customFields += fields.length;
       if (item.reprompt === 1) summary.reprompt += 1;
       if (Array.isArray(raw.attachments) && raw.attachments.length > 0) summary.attachments += 1;
-      const groupIds = [
-        str(raw.folderId),
-        ...(Array.isArray(raw.collectionIds) ? raw.collectionIds.map(str) : []),
-      ].filter(Boolean);
       if (groupIds.length > 0) {
         summary.inFolders += 1;
         for (const groupId of groupIds) usedGroups.add(groupId);

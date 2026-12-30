@@ -8,6 +8,7 @@ import {
 } from '@marksyncr/core';
 import { deleteCloudData } from '../lib/api.js';
 import { VaultImport } from './VaultImport.jsx';
+import { VaultExport } from './VaultExport.jsx';
 import { AutofillSettings } from './AutofillSettings.jsx';
 
 // Service icons
@@ -751,6 +752,14 @@ export function Options() {
             description="Bring your passwords over from Bitwarden, 1Password, Chrome or an OpenCreds database. The file is read in this page and encrypted before anything is stored; MarkSyncr never sees its contents."
           >
             <VaultImport />
+          </Section>
+
+          <Section
+            id="export"
+            title="Export the vault"
+            description="Keep an encrypted copy, or take everything to another password manager. The file is made in this page and is not sent anywhere."
+          >
+            <VaultExport />
           </Section>
 
           {/* Export Modal */}

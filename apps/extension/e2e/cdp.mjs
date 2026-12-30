@@ -166,12 +166,18 @@ export class Page {
 
   static async open(cdp, url = 'about:blank') {
     const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
+    const page = await Page.attach(cdp, targetId);
+    if (url !== 'about:blank') await page.goto(url);
+    return page;
+  }
+
+  /** Drive a tab or window that is already open. */
+  static async attach(cdp, targetId) {
     const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
     const page = new Page(cdp, sessionId, targetId);
     await page.send('Page.enable');
     await page.send('Runtime.enable');
     await page.send('DOM.enable');
-    if (url !== 'about:blank') await page.goto(url);
     return page;
   }
 

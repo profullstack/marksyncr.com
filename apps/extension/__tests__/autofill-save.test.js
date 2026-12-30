@@ -542,6 +542,9 @@ describe('saying no', () => {
       menuOnFocus: false,
       askToSave: true,
       askToSaveCards: false,
+      passkeys: true,
+      badge: true,
+      fillOnLoad: false,
     });
   });
 });

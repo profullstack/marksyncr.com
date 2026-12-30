@@ -80,6 +80,31 @@
       "all_frames": true,
       "match_about_blank": false,
       "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "passkey-page/index.js"
+      ],
+      "all_frames": true,
+      "match_about_blank": false,
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "passkey-bridge/index.js"
+      ],
+      "all_frames": true,
+      "match_about_blank": false,
+      "run_at": "document_start"
     }
   ],
   "commands": {

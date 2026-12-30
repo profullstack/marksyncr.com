@@ -44,11 +44,13 @@ export async function saveVaultMeta(meta) {
 
 /**
  * List encrypted item rows.
- * @param {{ trash?: boolean, since?: string }} [options]
+ * @param {{ trash?: boolean, since?: string, onServerTime?: (iso: string) => void }} [options]
+ *   `onServerTime` is told the server's own clock as the listing started, which
+ *   is the only clock `since` can safely be measured against next time.
  * @returns {Promise<Object[]>} every row
  * @throws when any page could not be loaded
  */
-export async function fetchVaultItems({ trash = false, since } = {}) {
+export async function fetchVaultItems({ trash = false, since, onServerTime } = {}) {
   // The server caps one response at MAX_PAGE_SIZE (1000) and always has, so a
   // single request silently truncated any vault larger than that -- the items
   // were stored and simply never listed. Page until a short response says the
@@ -76,6 +78,10 @@ export async function fetchVaultItems({ trash = false, since } = {}) {
     }
     if (response.status === 401) throw new Error('You are signed out. Sign in to MarkSyncr again.');
     if (!response.ok) throw new Error(`MarkSyncr could not load your vault (${response.status}).`);
+    if (!offset && onServerTime) {
+      const at = Date.parse(response.headers?.get?.('date') || '');
+      if (Number.isFinite(at)) onServerTime(new Date(at).toISOString());
+    }
     return response.json();
   };
 

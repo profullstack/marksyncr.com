@@ -14,6 +14,8 @@
  * 5. Server validates extension_token and returns new access_token
  */
 
+import { clearVaultDisk } from './vault-disk.js';
+
 const APP_URL = import.meta.env.VITE_APP_URL || 'http://localhost:3000';
 
 /**
@@ -81,6 +83,7 @@ async function clearUserData() {
   } catch {
     /* session storage unavailable — nothing to clear */
   }
+  await clearVaultDisk();
 }
 
 /**

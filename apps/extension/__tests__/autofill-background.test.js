@@ -27,6 +27,7 @@ const { mockBrowser, state } = vi.hoisted(() => {
 
 vi.mock('webextension-polyfill', () => ({ default: mockBrowser }));
 vi.mock('../src/background/vault-session.js', () => ({
+  isVerified: (item) => item.reprompt !== 1,
   vaultExists: vi.fn(async () => state.exists),
   getUnlockedItems: vi.fn(async () =>
     state.locked ? { success: false, locked: true, error: 'Vault is locked' } : { success: true, items: state.items }
@@ -190,5 +191,45 @@ describe('offering a card on behalf of a small payment frame', () => {
     state.exists = false;
     expect(await ask('AUTOFILL_OFFER_IN_TOP', undefined, stripe())).toEqual({ success: true, shown: false });
     expect(state.sent.filter((s) => s.message.type === 'AUTOFILL_OFFER')).toHaveLength(0);
+  });
+});
+
+describe('identities, new passwords and items that ask again', () => {
+  const home = {
+    id: 'home',
+    type: 'identity',
+    name: 'Home',
+    identity: { firstName: 'Ada', lastName: 'L', email: 'ada@x.test', ssn: '078-05-1120' },
+  };
+
+  it('offers an identity by name and fills it on request, on secure pages only', async () => {
+    state.items = [home];
+    const url = 'https://shop.example.com/checkout';
+    const { items } = await ask('AUTOFILL_QUERY', { kind: 'identity' }, frame(url));
+    expect(items).toEqual([
+      { id: 'home', type: 'identity', name: 'Home', subtitle: 'Ada L · ada@x.test' },
+    ]);
+    const res = await ask('AUTOFILL_FILL', { kind: 'identity', itemId: 'home' }, frame(url));
+    expect(res.identity.firstName).toBe('Ada');
+    const plain = frame('http://shop.example.com/checkout');
+    expect((await ask('AUTOFILL_QUERY', { kind: 'identity' }, plain)).items).toEqual([]);
+    expect((await ask('AUTOFILL_FILL', { kind: 'identity', itemId: 'home' }, plain)).success).toBe(false);
+  });
+
+  it('makes a different password each time, and none without a vault', async () => {
+    const page = frame('https://shop.example.com/join');
+    const one = await ask('AUTOFILL_QUERY', { kind: 'new-password' }, page);
+    const two = await ask('AUTOFILL_QUERY', { kind: 'new-password' }, page);
+    expect(one.items[0].subtitle).toHaveLength(20);
+    expect(one.items[0].subtitle).not.toBe(two.items[0].subtitle);
+    state.exists = false;
+    expect((await ask('AUTOFILL_QUERY', { kind: 'new-password' }, page)).items).toEqual([]);
+  });
+
+  it('does not hand over an item that asks for the vault password first', async () => {
+    state.items = [{ ...gh, reprompt: 1 }];
+    const res = await ask('AUTOFILL_FILL', { kind: 'login', itemId: 'gh' }, frame('https://github.com/'));
+    expect(res).toMatchObject({ success: false, reprompt: true });
+    expect(JSON.stringify(res)).not.toContain('pw-gh');
   });
 });

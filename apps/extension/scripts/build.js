@@ -82,15 +82,17 @@ function buildVite() {
  * ever happens instead of shipping it.
  */
 function assertContentScriptStandalone() {
-  const file = join(CHROME_DIR, 'autofill/index.js');
-  if (!existsSync(file)) {
-    throw new Error('autofill/index.js missing from the build');
-  }
-  const code = readFileSync(file, 'utf-8');
-  if (/^\s*(import\s|export\s)/m.test(code) || /\bimport\(/.test(code)) {
-    throw new Error(
-      'autofill/index.js contains import/export: the content script shares a module with another entry'
-    );
+  for (const name of ['autofill', 'passkey-page', 'passkey-bridge']) {
+    const file = join(CHROME_DIR, name, 'index.js');
+    if (!existsSync(file)) {
+      throw new Error(`${name}/index.js missing from the build`);
+    }
+    const code = readFileSync(file, 'utf-8');
+    if (/^\s*(import\s|export\s)/m.test(code) || /\bimport\(/.test(code)) {
+      throw new Error(
+        `${name}/index.js contains import/export: the content script shares a module with another entry`
+      );
+    }
   }
 }
 

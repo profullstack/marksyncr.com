@@ -32,6 +32,10 @@ import {
   decryptItems,
   toBase64,
   fromBase64,
+  utf8Encode,
+  utf8Decode,
+  aesGcmEncrypt,
+  aesGcmDecrypt,
   ITEM_TYPE,
   ITEM_TYPE_NAME,
 } from '@marksyncr/vault';
@@ -46,6 +50,13 @@ import {
   patchVaultItem,
   deleteVaultItem,
 } from '../lib/vault-api.js';
+import {
+  readVaultCopy,
+  writeVaultCopy,
+  readVaultMeta,
+  writeVaultMeta,
+} from '../lib/vault-disk.js';
+import { foldersIn, needsReprompt, pageOf, rowOf } from '../lib/vault-list.js';
 
 /** Where the unlocked key lives. Session storage only — never storage.local. */
 const SESSION_KEY = 'vault-user-key';
@@ -137,7 +148,10 @@ export async function onVaultLockAlarm() {
 
 /** Forget the key. Called by the alarm, by sign-out, and by the Lock button. */
 export async function lockVault() {
-  invalidateItemCache();
+  // Something saved a moment ago is still on its way to this device's copy.
+  if (copyTimer) await keepCopyNow().catch(() => {});
+  forgetItems();
+  verified.clear();
   try {
     await browser.storage.session?.remove(SESSION_KEY);
   } catch {
@@ -162,10 +176,16 @@ export async function getVaultStatus() {
   // "unlock" and "set up" — but that is the only reason to call the API here.
   let exists = null;
   if (!key) {
-    const meta = await fetchVaultMeta().catch(() => null);
+    const meta = await vaultMeta();
     exists = meta ? Boolean(meta.exists) : null;
   } else {
     exists = true;
+  }
+
+  // Could not ask, and nothing remembered. Not the same as "no vault": saying
+  // so would offer to create one over the vault that is there.
+  if (exists === null) {
+    return { success: false, error: 'Could not reach MarkSyncr. Check your connection.' };
   }
 
   return {
@@ -175,6 +195,48 @@ export async function getVaultStatus() {
     lockMinutes: prefs.lockMinutes,
     sessionSupported: Boolean(browser.storage.session),
   };
+}
+
+/**
+ * The key material: from the server, or the copy on this device when the
+ * server cannot be reached. The server is asked first because a password
+ * changed on another device has to take effect here.
+ */
+async function vaultMeta() {
+  const res = await fetchVaultMeta().catch(() => null);
+  if (res) {
+    if (res.exists && res.meta) await writeVaultMeta(res.meta);
+    return res;
+  }
+  const meta = await readVaultMeta();
+  return meta ? { exists: true, meta } : null;
+}
+
+/** How long one answer to "vault password again" opens that one item for. */
+const VERIFIED_MS = 60 * 1000;
+/** Item id to the time its confirmation runs out. Worker memory only. */
+const verified = new Map();
+
+/** Whether this item may be opened or filled without asking again. */
+export function isVerified(item) {
+  return !needsReprompt(item) || (verified.get(item.id) || 0) > Date.now();
+}
+
+/**
+ * Check the vault password again, for an item set to ask, or before an export.
+ * @param {string} password
+ * @param {string} [itemId] the item it opens
+ */
+export async function verifyPassword(password, itemId) {
+  const meta = (await readVaultMeta()) || (await vaultMeta())?.meta;
+  if (!meta) return { success: false, error: 'Could not reach MarkSyncr. Check your connection.' };
+  try {
+    await unlockVault(password, meta);
+  } catch {
+    return { success: false, error: 'Incorrect password' };
+  }
+  if (itemId) verified.set(itemId, Date.now() + VERIFIED_MS);
+  return { success: true };
 }
 
 /**
@@ -193,6 +255,7 @@ export async function setupVault(password) {
   if (!saved) {
     return { success: false, error: 'Could not save the vault. Check your connection.' };
   }
+  await writeVaultMeta(meta);
 
   await setSessionKey(userKey);
   // Any "no vault" remembered from before this moment is now wrong.
@@ -206,15 +269,18 @@ export async function setupVault(password) {
  * @param {string} password
  */
 export async function unlock(password) {
-  const res = await fetchVaultMeta();
-  if (!res?.exists) {
+  const res = await vaultMeta();
+  if (!res) return { success: false, error: 'Could not reach MarkSyncr. Check your connection.' };
+  if (!res.exists) {
     return { success: false, error: 'No vault has been set up yet' };
   }
 
   try {
     const { userKey } = await unlockVault(password, res.meta);
     await setSessionKey(userKey);
-    await ensureSyncKey().catch(() => {});
+    // Neither is worth making the person wait for.
+    ensureSyncKey().catch(() => {});
+    getUnlockedItems().catch(() => {});
     return { success: true, unlocked: true };
   } catch (err) {
     // unlockVault throws a deliberately uninformative "Incorrect password" for
@@ -239,6 +305,7 @@ export async function recoverVault(recoveryKey, newPassword) {
     const { meta } = await rewrapUserKey(userKey, newPassword, res.meta);
     const saved = await saveVaultMeta(meta);
     if (!saved) return { success: false, error: 'Could not save the new password' };
+    await writeVaultMeta(meta);
 
     await setSessionKey(userKey);
     return { success: true, unlocked: true };
@@ -264,6 +331,7 @@ export async function changeMasterPassword(currentPassword, newPassword) {
     const { meta } = await rewrapUserKey(userKey, newPassword, res.meta);
     const saved = await saveVaultMeta(meta);
     if (!saved) return { success: false, error: 'Could not save the new password' };
+    await writeVaultMeta(meta);
 
     await setSessionKey(userKey);
     return { success: true };
@@ -321,88 +389,314 @@ async function requireKey() {
   return key;
 }
 
-/* ---------- decrypted item cache, for autofill ----------
-   Autofill asks for matches every time a login or payment field is focused,
-   and listing means fetching and decrypting the whole vault. The decrypted
-   items are kept in service-worker memory for a short while instead. That is
-   the same trust boundary as the key itself (which sits in session storage
-   for the whole unlock), it dies with the worker, and it is dropped on lock
-   and on every write so a fill never uses a stale or deleted item. */
+/* ---------- the decrypted items ----------
+   Held in worker memory while the vault is unlocked: the same trust boundary
+   as the key itself, gone when the worker is stopped and dropped on lock. A
+   worker is stopped after half a minute idle, so behind it is the sealed copy
+   on this device (../lib/vault-disk.js), and behind that the server.
 
-const ITEM_CACHE_MS = 2 * 60 * 1000;
-/** @type {{ at: number, items: Object[], failed: Object[] }|null} */
-let itemCache = null;
+   Whoever asks gets what is at hand straight away. Anything older than a
+   minute is brought up to date in the background, by asking only for what
+   changed since last time. */
+
+const SYNC_EVERY_MS = 60 * 1000;
+/** Deletions leave no trace to ask about, so the whole list is compared daily. */
+const FULL_EVERY_MS = 24 * 60 * 60 * 1000;
+/** Asked for again on every sync, for a write that was still in flight. */
+const OVERLAP_MS = 60 * 1000;
+const COPY_AAD = 'marksyncr:vault:copy:1';
+
 /**
- * The load in progress, shared by everyone who asks meanwhile. A large vault
- * takes seconds, and the popup, the field menu and the save question all want
- * it at the same moment.
+ * @type {{ items: Object[], failed: Object[], since: string|null,
+ *   syncedAt: number, fullAt: number }|null}
+ */
+let held = null;
+/** Someone knows the held items are out of date: do not answer from them. */
+let mustSync = false;
+/**
+ * The load or sync in progress, shared by everyone who asks meanwhile.
  * @type {Promise<Object>|null}
  */
 let itemLoad = null;
+/** Moves on when the vault locks, so a load overtaken by that is thrown away. */
+let generation = 0;
+/** Moves on with every write here, so a sync that started before one is redone. */
+let writes = 0;
 
-/** Forget the cached items. Called on lock and after every vault write. */
-export function invalidateItemCache() {
-  itemCache = null;
-  // A load that started before this moment may hold what was just changed.
+const collator = new Intl.Collator();
+const byName = (a, b) => collator.compare(a.name || '', b.name || '');
+
+/** Drop everything held in memory. */
+function forgetItems() {
+  held = null;
   itemLoad = null;
+  mustSync = false;
+  generation += 1;
+}
+
+/** What is held may be stale: the next one to ask waits for a sync. */
+export function invalidateItemCache() {
+  mustSync = true;
+  writes += 1;
+}
+
+/** Rows to items, carrying the revision and trash state the ciphertext lacks. */
+async function openRows(userKey, rows) {
+  const { items, failed } = await decryptItems(userKey, rows);
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  return {
+    failed,
+    items: items.map((item) => ({
+      ...item,
+      revision: byId.get(item.id)?.revision ?? 1,
+      deletedAt: byId.get(item.id)?.deleted_at ?? null,
+    })),
+  };
+}
+
+let copyTimer = null;
+/** Seal what is held onto this device. */
+async function keepCopyNow() {
+  clearTimeout(copyTimer);
+  copyTimer = null;
+  const key = await getSessionKey();
+  if (!key || !held) return;
+  const sealed = await aesGcmEncrypt(key, utf8Encode(JSON.stringify(held)), utf8Encode(COPY_AAD));
+  // Signed out while sealing: leave nothing new behind.
+  if (await getSessionKey()) await writeVaultCopy(sealed);
+}
+
+/** The same, once things settle: an import is hundreds of changes in a row. */
+function keepCopy() {
+  clearTimeout(copyTimer);
+  copyTimer = setTimeout(() => {
+    keepCopyNow().catch((err) => {
+      console.warn('[MarkSyncr] Could not keep a local vault copy:', err?.message);
+    });
+  }, 300);
+}
+
+/** The copy on this device, or null: none yet, another account's, or damaged. */
+async function openCopy(userKey) {
+  const sealed = await readVaultCopy();
+  if (!sealed) return null;
+  try {
+    const plain = await aesGcmDecrypt(
+      userKey,
+      sealed.iv,
+      sealed.ciphertext,
+      utf8Encode(COPY_AAD)
+    );
+    const copy = JSON.parse(utf8Decode(plain));
+    return Array.isArray(copy.items) ? copy : null;
+  } catch {
+    return null;
+  }
+}
+
+function tellPages() {
+  try {
+    browser.runtime?.sendMessage?.({ type: 'VAULT_CHANGED' })?.catch?.(() => {});
+  } catch {
+    /* no page is open to hear it */
+  }
+}
+
+async function fetchEverything(userKey) {
+  let since = null;
+  const rows = await fetchVaultItems({ trash: false, onServerTime: (at) => (since = at) });
+  const { items, failed } = await openRows(userKey, rows);
+  items.sort(byName);
+  const now = Date.now();
+  return { items, failed, since, syncedAt: now, fullAt: now };
+}
+
+/** What changed since `base` was brought up to date. */
+async function fetchChanges(userKey, base) {
+  const since = new Date(Date.parse(base.since) - OVERLAP_MS).toISOString();
+  let next = null;
+  const [active, trashed] = await Promise.all([
+    fetchVaultItems({ trash: false, since, onServerTime: (at) => (next = at) }),
+    fetchVaultItems({ trash: true, since }),
+  ]);
+  // The overlap brings back rows already held; only new revisions are opened.
+  const had = new Map(base.items.map((item) => [item.id, item.revision]));
+  const fresh = active.filter((row) => had.get(row.id) !== row.revision);
+  return { ...(await openRows(userKey, fresh)), trashed, since: next || base.since };
 }
 
 /**
- * The decrypted, non-trashed items, from cache when fresh.
+ * Apply changes to whatever is held now, which may have moved on while they
+ * were being fetched: the higher revision of an item wins.
+ * @returns {boolean} whether anything is different
+ */
+function applyChanges({ items, failed, trashed, since }) {
+  const byId = new Map(held.items.map((item) => [item.id, item]));
+  let changed = false;
+  for (const item of items) {
+    if ((byId.get(item.id)?.revision ?? 0) >= item.revision) continue;
+    byId.set(item.id, item);
+    changed = true;
+  }
+  for (const row of trashed) {
+    if (!byId.has(row.id) || byId.get(row.id).revision > row.revision) continue;
+    byId.delete(row.id);
+    changed = true;
+  }
+  const known = new Set([...failed.map((entry) => entry.id), ...trashed.map((row) => row.id)]);
+  held = {
+    items: changed ? [...byId.values()].sort(byName) : held.items,
+    failed: held.failed.filter((entry) => !known.has(entry.id) && !byId.has(entry.id)).concat(failed),
+    since,
+    syncedAt: Date.now(),
+    fullAt: held.fullAt,
+  };
+  return changed;
+}
+
+/** Fetch what is new, or everything, and hold it. Shared while it runs. */
+function syncItems(userKey) {
+  if (itemLoad) return itemLoad;
+  const startedIn = generation;
+  const overtaken = { success: false, locked: true, error: 'Vault is locked' };
+  const load = (async () => {
+    try {
+      if (held?.since && Date.now() - held.fullAt < FULL_EVERY_MS) {
+        const before = writes;
+        const changes = await fetchChanges(userKey, held);
+        if (generation !== startedIn) return overtaken;
+        const changed = applyChanges(changes);
+        // Declared stale again meanwhile: the next one to ask syncs once more.
+        if (writes === before) mustSync = false;
+        keepCopy();
+        if (changed) tellPages();
+        return answer();
+      }
+      for (;;) {
+        const before = writes;
+        const all = await fetchEverything(userKey);
+        if (generation !== startedIn) return overtaken;
+        // Something was written here meanwhile, and this may predate it.
+        if (writes !== before) continue;
+        const refreshed = Boolean(held);
+        held = all;
+        mustSync = false;
+        keepCopy();
+        if (refreshed) tellPages();
+        return answer();
+      }
+    } catch (err) {
+      return { success: false, error: err.message || 'Could not load the vault' };
+    } finally {
+      if (itemLoad === load) itemLoad = null;
+    }
+  })();
+  itemLoad = load;
+  return load;
+}
+
+const answer = () => ({ success: true, items: held.items, failed: held.failed, unlocked: true });
+
+/** Reading the copy on this device, shared by everyone who asks meanwhile. */
+let copyLoad = null;
+
+/**
+ * The decrypted, non-trashed items: from memory, this device or the server,
+ * whichever is first to have them.
  * @returns {Promise<{ success: boolean, items?: Object[], failed?: Object[], unlocked?: boolean, locked?: boolean, error?: string }>}
  */
 export async function getUnlockedItems() {
   const key = await getSessionKey();
   if (!key) {
-    invalidateItemCache();
+    forgetItems();
     return { success: false, locked: true, error: 'Vault is locked' };
   }
-  if (itemCache && Date.now() - itemCache.at < ITEM_CACHE_MS) {
-    return { success: true, items: itemCache.items, failed: itemCache.failed, unlocked: true };
-  }
-  if (!itemLoad) {
-    const load = listItems({ trash: false }).then((res) => {
-      // Only the load that is still current may fill the cache: one that was
-      // overtaken by a lock or a write is answered, and then forgotten.
-      if (itemLoad === load) {
-        itemLoad = null;
-        if (res.success) itemCache = { at: Date.now(), items: res.items, failed: res.failed };
-      }
-      return res;
+  if (!held) {
+    const startedIn = generation;
+    copyLoad ||= openCopy(key).finally(() => {
+      copyLoad = null;
     });
-    itemLoad = load;
+    const copy = await copyLoad;
+    // However recent it says it is, it was written by a worker that has since
+    // stopped, so what changed after it is asked for right away.
+    if (copy && !held && generation === startedIn) held = { ...copy, syncedAt: 0 };
   }
-  return itemLoad;
+  if (!held || mustSync) {
+    const res = await syncItems(key);
+    // That may have been a sync begun before the change it was wanted for.
+    return res.success && mustSync ? syncItems(key) : res;
+  }
+  if (Date.now() - held.syncedAt > SYNC_EVERY_MS) syncItems(key).catch(() => {});
+  return answer();
+}
+
+/** Put an item this browser just wrote into what is held. */
+function holdItem(item) {
+  writes += 1;
+  if (!held) return;
+  held = {
+    ...held,
+    items: held.items
+      .filter((it) => it.id !== item.id)
+      .concat(item)
+      .sort(byName),
+  };
+  keepCopy();
+}
+
+function dropItem(id) {
+  writes += 1;
+  if (!held) return;
+  held = { ...held, items: held.items.filter((it) => it.id !== id) };
+  keepCopy();
 }
 
 /**
- * List decrypted items.
+ * List decrypted items, straight from the server.
  * @param {{ trash?: boolean }} [options]
  */
 export async function listItems({ trash = false } = {}) {
   try {
     const userKey = await requireKey();
-    const rows = await fetchVaultItems({ trash });
-    const { items, failed } = await decryptItems(userKey, rows);
-
-    // Sort by name for a stable list; the API orders by updated_at, which
-    // reshuffles the list every time the user edits something.
-    items.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
-
-    // Carry the server's revision and trash state alongside each item — the
-    // client needs the revision to write, and it is not inside the ciphertext.
-    const byId = new Map(rows.map((row) => [row.id, row]));
-    const withMeta = items.map((item) => ({
-      ...item,
-      revision: byId.get(item.id)?.revision ?? 1,
-      deletedAt: byId.get(item.id)?.deleted_at ?? null,
-    }));
-
-    return { success: true, items: withMeta, failed, unlocked: true };
+    const { items, failed } = await openRows(userKey, await fetchVaultItems({ trash }));
+    items.sort(byName);
+    return { success: true, items, failed, unlocked: true };
   } catch (err) {
     if (err.message === 'LOCKED') return { success: false, locked: true, error: 'Vault is locked' };
     return { success: false, error: err.message || 'Could not load the vault' };
   }
+}
+
+/**
+ * One page of rows for the popup, without secrets.
+ * @param {Object} ask see {@link pageOf}; `trash` lists the trash, `ids` puts
+ *   exactly those items in that order.
+ */
+export async function queryItems(ask = {}) {
+  const res = ask.trash ? await listItems({ trash: true }) : await getUnlockedItems();
+  if (!res.success) return res;
+  const base = {
+    success: true,
+    all: res.items.length,
+    failed: res.failed.length,
+    folders: foldersIn(res.items),
+  };
+  if (Array.isArray(ask.ids)) {
+    const byId = new Map(res.items.map((item) => [item.id, item]));
+    const rows = ask.ids.map((id) => byId.get(id)).filter(Boolean);
+    return { ...base, rows: rows.map(rowOf), total: rows.length };
+  }
+  return { ...base, ...pageOf(res.items, ask) };
+}
+
+/** One whole item, to show, edit or copy from. */
+export async function getItem(id) {
+  const res = await getUnlockedItems();
+  if (!res.success) return res;
+  const item = res.items.find((it) => it.id === id);
+  if (!item) return { success: false, error: 'That item is no longer in the vault' };
+  if (!isVerified(item)) return { success: false, reprompt: true, error: 'Enter your vault password' };
+  return { success: true, item };
 }
 
 /**
@@ -413,7 +707,6 @@ export async function listItems({ trash = false } = {}) {
  * @param {Object} item a plaintext item
  */
 export async function saveItem(item) {
-  invalidateItemCache();
   try {
     const userKey = await requireKey();
     const row = await encryptItem(userKey, item);
@@ -421,6 +714,7 @@ export async function saveItem(item) {
     if (item.revision) {
       const result = await updateVaultItem(item.id, { ...row, revision: item.revision });
       if (result?.conflict) {
+        invalidateItemCache();
         return {
           success: false,
           conflict: true,
@@ -428,12 +722,16 @@ export async function saveItem(item) {
         };
       }
       if (!result) return { success: false, error: 'Could not save the item' };
-      return { success: true, item: { ...item, revision: result.revision } };
+      const saved = { ...item, revision: result.revision };
+      holdItem(saved);
+      return { success: true, item: saved };
     }
 
     const created = await createVaultItem(row);
     if (!created) return { success: false, error: 'Could not save the item' };
-    return { success: true, item: { ...item, revision: created.revision } };
+    const saved = { ...item, revision: created.revision ?? 1 };
+    holdItem(saved);
+    return { success: true, item: saved };
   } catch (err) {
     if (err.message === 'LOCKED') return { success: false, locked: true, error: 'Vault is locked' };
     return { success: false, error: err.message || 'Could not save the item' };
@@ -476,10 +774,10 @@ export function buildItem(type, fields, existing) {
 
 /** Move an item to the trash. */
 export async function trashItem(id) {
-  invalidateItemCache();
   try {
     await requireKey();
     const ok = await patchVaultItem(id, 'trash');
+    if (ok) dropItem(id);
     return ok ? { success: true } : { success: false, error: 'Could not move the item to trash' };
   } catch (err) {
     if (err.message === 'LOCKED') return { success: false, locked: true, error: 'Vault is locked' };
@@ -502,10 +800,10 @@ export async function restoreItem(id) {
 
 /** Delete an item permanently. */
 export async function destroyItem(id) {
-  invalidateItemCache();
   try {
     await requireKey();
     const ok = await deleteVaultItem(id);
+    if (ok) dropItem(id);
     return ok ? { success: true } : { success: false, error: 'Could not delete the item' };
   } catch (err) {
     if (err.message === 'LOCKED') return { success: false, locked: true, error: 'Vault is locked' };
@@ -544,7 +842,7 @@ const IMPORT_BATCH_SIZE = 200;
  * as done rather than as an error.
  *
  * @type {{total: number, done: number, imported: number, already: number,
- *   failed: number, running: boolean, failures: Array, error: string|null}|null}
+ *   updated: number, failed: number, running: boolean, failures: Array, error: string|null}|null}
  */
 let importJob = null;
 
@@ -554,8 +852,54 @@ export function getImportProgress() {
   return { success: true, job: { ...importJob, failures: importJob.failures.slice(0, 20) } };
 }
 
+/** What makes two logins the same one, whatever ids they arrived under. */
+function loginIdentity(item) {
+  if (item.type !== 'login') return null;
+  const { username = '', password = '', uris = [] } = item.login || {};
+  if (!username && !password) return null;
+  const sites = uris.map((entry) => entry?.uri ?? entry).sort();
+  return JSON.stringify([item.name, username, password, sites]);
+}
+
+/**
+ * What an imported item has that the stored copy of it lacks, added to the
+ * stored one; or null when there is nothing to add.
+ *
+ * Only passkeys, a folder and "ask again" are ever added. They are what
+ * earlier versions left behind on import, and adding them loses nothing.
+ * Everything else stays as it is here, because it may have been changed since.
+ */
+export function mergeImported(stored, incoming) {
+  const merged = { ...stored };
+  let changed = false;
+  if (incoming.folder && !stored.folder) {
+    merged.folder = incoming.folder;
+    changed = true;
+  }
+  if (incoming.reprompt === 1 && stored.reprompt !== 1) {
+    merged.reprompt = 1;
+    changed = true;
+  }
+  if (stored.type === 'login' && incoming.type === 'login') {
+    const have = stored.login?.fido2Credentials || [];
+    const ids = new Set(have.map((passkey) => passkey.credentialId));
+    const extra = (incoming.login?.fido2Credentials || []).filter(
+      (passkey) => !ids.has(passkey.credentialId)
+    );
+    if (extra.length > 0) {
+      merged.login = { ...stored.login, fido2Credentials: [...have, ...extra] };
+      changed = true;
+    }
+  }
+  return changed ? merged : null;
+}
+
 /**
  * Import parsed items, encrypting each one.
+ *
+ * An item the vault already has, by id or by being the same login, is not
+ * stored twice. If the file knows something about it that the vault does not
+ * (its passkey, its folder), that is added; see {@link mergeImported}.
  *
  * Returns as soon as the work is scheduled rather than when it finishes: the
  * caller is a popup or an options tab, and neither is guaranteed to still be
@@ -580,19 +924,55 @@ export async function importItems(items) {
     return { success: false, error: err.message };
   }
 
-  invalidateItemCache();
-  const queue = Array.isArray(items) ? items.slice() : [];
+  // Asked again after the wait above, and claimed before the next one, so two
+  // imports started together cannot both get past here.
+  if (importJob?.running) {
+    return { success: false, error: 'An import is already running' };
+  }
+  const incoming = Array.isArray(items) ? items : [];
   importJob = {
-    total: queue.length,
+    total: incoming.length,
     done: 0,
     imported: 0,
     already: 0,
+    updated: 0,
     failed: 0,
     running: true,
     failures: [],
     error: null,
   };
   const job = importJob;
+
+  const vault = await getUnlockedItems();
+  if (!vault.success) {
+    job.running = false;
+    job.error = vault.error;
+    return { success: false, locked: vault.locked, error: vault.error };
+  }
+  const storedById = new Map(vault.items.map((item) => [item.id, item]));
+  const storedLogins = new Map();
+  for (const item of vault.items) {
+    const identity = loginIdentity(item);
+    if (identity) storedLogins.set(identity, item);
+  }
+  const queue = [];
+  /** By id, so two rows of the file about one stored item make one write. */
+  const merging = new Map();
+  for (const item of incoming) {
+    const stored = storedById.get(item.id) || storedLogins.get(loginIdentity(item));
+    if (!stored) {
+      queue.push(item);
+      continue;
+    }
+    const merged = mergeImported(merging.get(stored.id) || stored, item);
+    if (merged && !merging.has(stored.id)) merging.set(stored.id, merged);
+    else {
+      if (merged) merging.set(stored.id, merged);
+      job.already += 1;
+      job.done += 1;
+    }
+  }
+  const merges = [...merging.values()];
 
   // Items are sent in batches rather than one request each. A few thousand
   // passwords was a few thousand round trips, which is minutes of waiting that
@@ -654,9 +1034,23 @@ export async function importItems(items) {
     }
   };
 
-  const run = Promise.all(
-    Array.from({ length: Math.min(IMPORT_CONCURRENCY, queue.length) }, worker)
-  )
+  const mergeWorker = async () => {
+    for (let item = merges.shift(); item; item = merges.shift()) {
+      const res = await saveItem(item);
+      if (res.success) job.updated += 1;
+      else {
+        job.failed += 1;
+        job.failures.push({ name: item.name, reason: res.error });
+      }
+      job.done += 1;
+    }
+  };
+
+  const work = queue.length + merges.length;
+  const run = Promise.all([
+    ...Array.from({ length: Math.min(IMPORT_CONCURRENCY, queue.length) }, worker),
+    ...Array.from({ length: Math.min(IMPORT_CONCURRENCY, merges.length) }, mergeWorker),
+  ])
     .catch((err) => {
       job.error = err.message;
     })
@@ -667,12 +1061,13 @@ export async function importItems(items) {
 
   // Awaited only so a caller that wants the old blocking behaviour -- the tests,
   // and a small CSV where waiting is nicer than polling -- still gets a result.
-  if (queue.length <= IMPORT_CONCURRENCY * 4) {
+  if (work <= IMPORT_CONCURRENCY * 4) {
     await run;
     return {
       success: true,
       imported: job.imported,
       already: job.already,
+      updated: job.updated,
       failures: job.failures,
       finished: true,
     };

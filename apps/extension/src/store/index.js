@@ -403,6 +403,10 @@ export const useStore = create(
             return true;
           }
 
+          // Offline is not signed out. A session the server refused has been
+          // cleared from storage by now; anything else is worth keeping.
+          const { isLoggedIn } = await getBrowserAPI().storage.local.get('isLoggedIn');
+          if (!isLoggedIn) set({ user: null, isAuthenticated: false });
           return false;
         } catch (err) {
           console.error('Auth check failed:', err);
@@ -454,7 +458,15 @@ export const useStore = create(
             'settings',
             'lastSync',
             'sources',
+            'user',
+            'isLoggedIn',
           ]);
+
+          // Signed in, as far as this browser knows. Checked with the server
+          // below, but nobody has to wait for that to see their vault.
+          if (stored.isLoggedIn && stored.user) {
+            set({ user: stored.user, isAuthenticated: true });
+          }
 
           const updates = {};
 
