@@ -147,3 +147,17 @@ export {
   sealToSyncKey,
   openSealedToken,
 } from './sync-key.js';
+
+export {
+  COSE_ES256,
+  toBase64Url,
+  fromBase64Url,
+  credentialIdBytes,
+  passkeyId,
+  passkeysOf,
+  normalizePasskey,
+  createPasskey,
+  signWithPasskey,
+} from './passkey.js';
+
+export { exportBitwardenJson, exportCsv } from './export.js';

@@ -456,6 +456,18 @@ const DownloadIcon = ({ className = '' }) => (
 );
 
 // Main Popup component
+const TAB_KEY = 'marksyncr-popup-tab';
+const TABS = ['sync', 'shield', 'vault', 'pro', 'account'];
+
+function savedTab() {
+  try {
+    const saved = localStorage.getItem(TAB_KEY);
+    return TABS.includes(saved) ? saved : 'sync';
+  } catch {
+    return 'sync';
+  }
+}
+
 export function Popup() {
   const {
     status,
@@ -497,7 +509,15 @@ export function Popup() {
   } = useStore();
 
   const [isInitialized, setIsInitialized] = useState(false);
-  const [activeTab, setActiveTab] = useState('sync'); // 'sync' | 'shield' | 'vault' | 'pro' | 'account'
+  // 'sync' | 'shield' | 'vault' | 'pro' | 'account'. Opens where it was left.
+  const [activeTab, setActiveTab] = useState(savedTab);
+  useEffect(() => {
+    try {
+      localStorage.setItem(TAB_KEY, activeTab);
+    } catch {
+      /* opens on the first tab next time */
+    }
+  }, [activeTab]);
   const [exportMessage, setExportMessage] = useState(null);
   const [forceActionMessage, setForceActionMessage] = useState(null);
   const fileInputRef = useRef(null);
@@ -768,7 +788,8 @@ ${content}
     event.target.value = '';
   };
 
-  if (!isInitialized) {
+  // The vault does not depend on any of what is being fetched for the others.
+  if (!isInitialized && !(activeTab === 'vault' && isAuthenticated)) {
     return (
       <div className="flex h-full min-h-[480px] items-center justify-center bg-white">
         <SyncIcon className="h-8 w-8 text-primary-600" spinning />

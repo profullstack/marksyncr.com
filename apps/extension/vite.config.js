@@ -52,6 +52,13 @@ function moveHtmlPlugin() {
         // Move the shield's warning page to /blocked.html at the package root.
         // The redirect rule names that exact path and it is declared as a
         // web_accessible_resource, so it cannot live under src/ or a subfolder.
+        // The window that asks about a passkey.
+        const passkeyHtml = resolve(srcDir, 'passkey', 'index.html');
+        if (existsSync(passkeyHtml)) {
+          mkdirSync(resolve(distDir, 'passkey'), { recursive: true });
+          renameSync(passkeyHtml, resolve(distDir, 'passkey', 'index.html'));
+        }
+
         const blockedHtml = resolve(srcDir, 'blocked', 'index.html');
         if (existsSync(blockedHtml)) {
           renameSync(blockedHtml, resolve(distDir, 'blocked.html'));
@@ -80,9 +87,12 @@ export default defineConfig(({ mode }) => {
           background: resolve(__dirname, 'src/background/index.js'),
           options: resolve(__dirname, 'src/options/index.html'),
           blocked: resolve(__dirname, 'src/blocked/index.html'),
-          // Content script: must come out as one classic script with no
+          passkey: resolve(__dirname, 'src/passkey/index.html'),
+          // Content scripts: each must come out as one classic script with no
           // imports (scripts/build.js fails the build otherwise).
           autofill: resolve(__dirname, 'src/autofill/content.js'),
+          'passkey-page': resolve(__dirname, 'src/passkey/page.js'),
+          'passkey-bridge': resolve(__dirname, 'src/passkey/bridge.js'),
         },
         output: {
           entryFileNames: '[name]/index.js',

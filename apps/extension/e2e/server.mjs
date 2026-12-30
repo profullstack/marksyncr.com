@@ -95,6 +95,43 @@ const PAGES = {
     </form>`
   ),
 
+  // A site with passkeys. The test plays the site's server: it makes the
+  // challenges and checks what comes back.
+  '/passkey': page(
+    'Passkeys',
+    `<form><label>Email <input id="user" name="email" autocomplete="username webauthn"></label></form>
+    <script>
+      const bytes = (text) => Uint8Array.from(atob(text.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+      window.outcome = null;
+      const settle = (promise) => {
+        window.outcome = null;
+        promise.then(
+          (cred) => { window.last = cred; window.outcome = cred.toJSON(); },
+          (err) => { window.outcome = { error: err.name }; }
+        );
+      };
+      window.register = (challenge, rpId, exclude = []) => settle(navigator.credentials.create({ publicKey: {
+        challenge: bytes(challenge), rp: { id: rpId, name: 'Key Shop' },
+        user: { id: bytes('dXNlci0x'), name: 'lee@example.com', displayName: 'Lee' },
+        pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -257 }],
+        excludeCredentials: exclude.map((id) => ({ type: 'public-key', id: bytes(id) })),
+        extensions: { credProps: true },
+      } }));
+      window.signIn = (challenge, rpId, extra = {}) => settle(navigator.credentials.get({
+        ...extra, publicKey: { challenge: bytes(challenge), rpId },
+      }));
+    </script>`
+  ),
+  '/address': page(
+    'Delivery',
+    `<form method="post" action="/thanks">
+      <label>First name <input id="fn" autocomplete="given-name"></label>
+      <label>Last name <input id="ln" autocomplete="family-name"></label>
+      <label>Street <input id="st" autocomplete="address-line1"></label>
+      <label>City <input id="ct" autocomplete="address-level2"></label>
+    </form>`
+  ),
+
   // A checkout with the whole card in the page.
   '/checkout': page(
     'Checkout',
@@ -193,6 +230,8 @@ export async function startServer() {
     failNextUpdateWith: null,
     /** Milliseconds to hold every list of items back, or 0. */
     itemsDelayMs: 0,
+    /** Rows of the vault sent out so far. */
+    rowsSent: 0,
     /** Status to answer every list of items with, or null for the items. */
     failItemsWith: null,
   };
@@ -260,7 +299,11 @@ export async function startServer() {
           const trash = url.searchParams.get('trash') === '1';
           const offset = Number(url.searchParams.get('offset')) || 0;
           const limit = Number(url.searchParams.get('limit')) || 1000;
-          const rows = [...state.items.values()].filter((row) => Boolean(row.deleted_at) === trash);
+          const since = url.searchParams.get('since');
+          const rows = [...state.items.values()].filter(
+            (row) => Boolean(row.deleted_at) === trash && (!since || row.updated_at > since)
+          );
+          state.rowsSent += rows.slice(offset, offset + limit).length;
           const page = rows.slice(offset, offset + limit);
           return json(res, 200, { items: page.map(publicRow), paged: true });
         }
@@ -307,11 +350,14 @@ export async function startServer() {
             iv: body.iv,
             type: body.type,
             revision: row.revision + 1,
+            updated_at: new Date().toISOString(),
           });
           return json(res, 200, { item: publicRow(row) });
         }
         if (req.method === 'PATCH') {
-          row.deleted_at = body.action === 'trash' ? new Date().toISOString() : null;
+          row.updated_at = new Date().toISOString();
+          row.deleted_at = body.action === 'trash' ? row.updated_at : null;
+          row.revision += 1;
           return json(res, 200, { item: publicRow(row) });
         }
         if (req.method === 'DELETE') {

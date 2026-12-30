@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { generatePassword, generatePassphrase, passwordEntropyBits } from '@marksyncr/vault';
+import { Generator } from './Generator.jsx';
 
 /**
  * Create and edit vault items.
@@ -169,24 +169,44 @@ function SecretField({ label, value, onChange, multiline = false }) {
   );
 }
 
-/** The password field, with reveal and a generator. */
+/**
+ * How often a password appears in known breaches (haveibeenpwned.com).
+ *
+ * The password is not sent, nor its hash: only the first five of the hash's
+ * forty characters, which some eight hundred other passwords share. The
+ * matching is done here, against everything the service lists under those five.
+ */
+export async function timesExposed(password) {
+  const digest = await crypto.subtle.digest('SHA-1', new TextEncoder().encode(password));
+  const hash = [...new Uint8Array(digest)]
+    .map((byte) => byte.toString(16).padStart(2, '0'))
+    .join('')
+    .toUpperCase();
+  const res = await fetch(`https://api.pwnedpasswords.com/range/${hash.slice(0, 5)}`, {
+    headers: { 'Add-Padding': 'true' },
+  });
+  if (!res.ok) throw new Error(String(res.status));
+  const line = (await res.text()).split(/\r?\n/).find((entry) => entry.startsWith(hash.slice(5)));
+  return line ? Number(line.split(':')[1]) || 0 : 0;
+}
+
+/** The password field, with reveal, a generator and a breach check. */
 function PasswordField({ value, onChange }) {
   const [revealed, setRevealed] = useState(false);
   const [showGenerator, setShowGenerator] = useState(false);
-  const [length, setLength] = useState(20);
-  const [usePassphrase, setUsePassphrase] = useState(false);
-  const [symbols, setSymbols] = useState(true);
+  const [exposed, setExposed] = useState('');
 
-  const generate = () => {
+  const check = async () => {
+    setExposed('Checking…');
     try {
-      onChange(
-        usePassphrase
-          ? generatePassphrase({ words: 5, capitalize: true, includeNumber: true })
-          : generatePassword({ length, symbols })
+      const times = await timesExposed(value);
+      setExposed(
+        times
+          ? `Found ${times.toLocaleString()} times in known breaches. Change this password.`
+          : 'Not found in any known breach.'
       );
-      setRevealed(true);
     } catch {
-      /* the options always satisfy the generator's minimums */
+      setExposed('Could not check just now.');
     }
   };
 
@@ -207,7 +227,10 @@ function PasswordField({ value, onChange }) {
         <input
           type={revealed ? 'text' : 'password'}
           value={value || ''}
-          onChange={(e) => onChange(e.target.value)}
+          onChange={(e) => {
+            setExposed('');
+            onChange(e.target.value);
+          }}
           autoComplete="new-password"
           spellCheck={false}
           className="min-w-0 flex-1 rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono text-xs focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500"
@@ -246,57 +269,27 @@ function PasswordField({ value, onChange }) {
         </button>
       </div>
 
-      {showGenerator && (
-        <div className="mt-2 space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-2.5">
-          <div className="flex gap-3 text-[11px]">
-            <label className="flex items-center gap-1.5">
-              <input
-                type="radio"
-                checked={!usePassphrase}
-                onChange={() => setUsePassphrase(false)}
-              />
-              Password
-            </label>
-            <label className="flex items-center gap-1.5">
-              <input type="radio" checked={usePassphrase} onChange={() => setUsePassphrase(true)} />
-              Passphrase
-            </label>
-          </div>
-
-          {!usePassphrase && (
-            <>
-              <label className="block text-[11px] text-slate-600">
-                Length: <span className="font-semibold tabular-nums">{length}</span>
-                <input
-                  type="range"
-                  min="8"
-                  max="64"
-                  value={length}
-                  onChange={(e) => setLength(Number(e.target.value))}
-                  className="mt-1 w-full"
-                />
-              </label>
-              <label className="flex items-center gap-1.5 text-[11px] text-slate-600">
-                <input
-                  type="checkbox"
-                  checked={symbols}
-                  onChange={(e) => setSymbols(e.target.checked)}
-                />
-                Include symbols
-              </label>
-              <p className="text-[10px] text-slate-400">
-                About {passwordEntropyBits({ length, symbols })} bits of entropy
-              </p>
-            </>
+      {value && (
+        <p className="mt-1 text-[10px] text-slate-500" role="status">
+          {exposed || (
+            <button type="button" onClick={check} className="text-primary-600 hover:underline">
+              Check whether this password has leaked
+            </button>
           )}
+        </p>
+      )}
 
-          <button
-            type="button"
-            onClick={generate}
-            className="w-full rounded-lg bg-primary-600 py-1.5 text-xs font-medium text-white hover:bg-primary-700"
-          >
-            Generate
-          </button>
+      {showGenerator && (
+        <div className="mt-2">
+          <Generator
+            passwordsOnly
+            onUse={(next) => {
+              onChange(next);
+              setExposed('');
+              setRevealed(true);
+              setShowGenerator(false);
+            }}
+          />
         </div>
       )}
     </div>
@@ -357,14 +350,34 @@ function PasswordHistory({ history }) {
  * @param {string} props.type item type when creating
  * @param {(type: string, fields: Object, existing: Object|null) => Promise<Object>} props.onSave
  * @param {() => void} props.onCancel
+ * @param {Object} [props.start] what a new item begins with
+ * @param {string[]} [props.folders] folders already in use, to choose from
+ * @param {(item: Object) => void} [props.onClone]
  */
-export function VaultItemEditor({ item, type: initialType, onSave, onCancel }) {
+export function VaultItemEditor({
+  item,
+  type: initialType,
+  start,
+  folders = [],
+  onSave,
+  onClone,
+  onCancel,
+}) {
   const type = item?.type || initialType || 'login';
-  const [name, setName] = useState(item?.name || '');
-  const [notes, setNotes] = useState(item?.notes || '');
-  const [group, setGroup] = useState(() => ({ ...(item?.[type] || {}) }));
-  const [uris, setUris] = useState(() => uriRows(item?.login?.uris));
-  const [customFields, setCustomFields] = useState(() => fieldRows(item?.fields));
+  const from = item || start;
+  const [name, setName] = useState(from?.name || '');
+  const [notes, setNotes] = useState(from?.notes || '');
+  const [folder, setFolder] = useState(from?.folder || '');
+  const [favorite, setFavorite] = useState(Boolean(from?.favorite));
+  const [reprompt, setReprompt] = useState(from?.reprompt === 1);
+  const [group, setGroup] = useState(() => {
+    const own = { ...(from?.[type] || {}) };
+    // A copy of a login is not a second registration of its passkey.
+    if (!item) delete own.fido2Credentials;
+    return own;
+  });
+  const [uris, setUris] = useState(() => uriRows(from?.login?.uris));
+  const [customFields, setCustomFields] = useState(() => fieldRows(from?.fields));
   const [revealedFields, setRevealedFields] = useState(() => new Set());
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -380,7 +393,9 @@ export function VaultItemEditor({ item, type: initialType, onSave, onCancel }) {
     setError('');
     setBusy(true);
 
-    const fields = { name, notes, [type]: { ...group } };
+    const fields = { name, notes, favorite, [type]: { ...group } };
+    if (folder.trim() || item?.folder) fields.folder = folder.trim();
+    if (reprompt || item?.reprompt) fields.reprompt = reprompt ? 1 : 0;
     if (type === 'login') {
       // Every website and its rule, not just the first: saving used to write
       // back one address with the default rule, which dropped the rest and
@@ -403,13 +418,25 @@ export function VaultItemEditor({ item, type: initialType, onSave, onCancel }) {
         <h3 className="text-sm font-semibold text-slate-900">
           {item ? 'Edit' : 'New'} {TYPE_LABELS[type].toLowerCase()}
         </h3>
-        <button
-          type="button"
-          onClick={onCancel}
-          className="text-xs text-slate-500 hover:text-slate-700"
-        >
-          Cancel
-        </button>
+        <div className="flex items-center gap-3 text-xs text-slate-500">
+          <button
+            type="button"
+            aria-pressed={favorite}
+            onClick={() => setFavorite((v) => !v)}
+            title={favorite ? 'Remove from favourites' : 'Add to favourites'}
+            className={favorite ? 'text-amber-500' : 'hover:text-slate-700'}
+          >
+            {favorite ? '★' : '☆'} Favourite
+          </button>
+          {item && onClone && (
+            <button type="button" onClick={() => onClone(item)} className="hover:text-slate-700">
+              Clone
+            </button>
+          )}
+          <button type="button" onClick={onCancel} className="hover:text-slate-700">
+            Cancel
+          </button>
+        </div>
       </div>
 
       <Field label="Name" value={name} onChange={setName} autoFocus />
@@ -473,6 +500,29 @@ export function VaultItemEditor({ item, type: initialType, onSave, onCancel }) {
             onChange={setField('totp')}
             mono
           />
+          {(group.fido2Credentials || []).map((passkey) => (
+            <div
+              key={passkey.credentialId}
+              className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 px-2.5 py-2 text-[11px]"
+            >
+              <span className="min-w-0 truncate text-slate-700">
+                <span className="font-medium">Passkey</span> for {passkey.rpId}
+                {passkey.userName ? ` · ${passkey.userName}` : ''}
+              </span>
+              <button
+                type="button"
+                onClick={() =>
+                  setField('fido2Credentials')(
+                    group.fido2Credentials.filter((other) => other !== passkey)
+                  )
+                }
+                aria-label={`Remove the passkey for ${passkey.rpId}`}
+                className="shrink-0 text-red-600 hover:underline"
+              >
+                Remove
+              </button>
+            </div>
+          ))}
           <PasswordHistory history={item?.history} />
         </>
       )}
@@ -496,14 +546,20 @@ export function VaultItemEditor({ item, type: initialType, onSave, onCancel }) {
 
       {type === 'identity' && (
         <>
-          <div className="grid grid-cols-2 gap-2">
+          <div className="grid grid-cols-3 gap-2">
+            <Field label="Title" value={group.title} onChange={setField('title')} />
             <Field label="First name" value={group.firstName} onChange={setField('firstName')} />
+            <Field label="Middle name" value={group.middleName} onChange={setField('middleName')} />
+          </div>
+          <div className="grid grid-cols-2 gap-2">
             <Field label="Last name" value={group.lastName} onChange={setField('lastName')} />
+            <Field label="Username" value={group.username} onChange={setField('username')} />
           </div>
           <Field label="Email" value={group.email} onChange={setField('email')} type="email" />
           <Field label="Phone" value={group.phone} onChange={setField('phone')} />
           <Field label="Company" value={group.company} onChange={setField('company')} />
           <Field label="Address" value={group.address1} onChange={setField('address1')} />
+          <Field label="Address 2" value={group.address2} onChange={setField('address2')} />
           <div className="grid grid-cols-2 gap-2">
             <Field label="City" value={group.city} onChange={setField('city')} />
             <Field label="Postal code" value={group.postalCode} onChange={setField('postalCode')} />
@@ -512,6 +568,17 @@ export function VaultItemEditor({ item, type: initialType, onSave, onCancel }) {
             <Field label="State" value={group.state} onChange={setField('state')} />
             <Field label="Country" value={group.country} onChange={setField('country')} />
           </div>
+          <SecretField label="Social security number" value={group.ssn} onChange={setField('ssn')} />
+          <SecretField
+            label="Passport number"
+            value={group.passportNumber}
+            onChange={setField('passportNumber')}
+          />
+          <SecretField
+            label="Licence number"
+            value={group.licenseNumber}
+            onChange={setField('licenseNumber')}
+          />
         </>
       )}
 
@@ -702,6 +769,29 @@ export function VaultItemEditor({ item, type: initialType, onSave, onCancel }) {
           + Add custom field
         </button>
       </div>
+
+      <label className="block">
+        <span className="text-[11px] font-medium text-slate-600">Folder</span>
+        <input
+          type="text"
+          list="vault-folders"
+          value={folder}
+          onChange={(e) => setFolder(e.target.value)}
+          placeholder="No folder"
+          autoComplete="off"
+          className="mt-0.5 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-sm focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500"
+        />
+        <datalist id="vault-folders">
+          {folders.map((entry) => (
+            <option key={entry} value={entry} />
+          ))}
+        </datalist>
+      </label>
+
+      <label className="flex items-center gap-2 text-[11px] text-slate-600">
+        <input type="checkbox" checked={reprompt} onChange={(e) => setReprompt(e.target.checked)} />
+        Ask for the vault password before showing or filling this
+      </label>
 
       {error && (
         <p className="rounded-lg bg-red-50 px-3 py-2 text-xs text-red-700" role="alert">

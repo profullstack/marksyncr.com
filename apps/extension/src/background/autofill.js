@@ -20,7 +20,10 @@
  */
 
 import browser from 'webextension-polyfill';
-import { getUnlockedItems, vaultExists } from './vault-session.js';
+import { generatePassword } from '@marksyncr/vault';
+import { getUnlockedItems, isVerified, vaultExists } from './vault-session.js';
+import { passkeyRowsFor } from './passkeys.js';
+import { rowOf } from '../lib/vault-list.js';
 import {
   loginMatchScore,
   isSecurePage,
@@ -34,7 +37,7 @@ export const AUTOFILL_PREFS_KEY = 'autofill-prefs';
 export const AUTOFILL_COMMAND = 'autofill';
 
 /**
- * Every autofill preference and its default. All are on unless turned off:
+ * Every autofill preference and its default:
  *
  * - inlineMenu      show the MarkSyncr button in login and payment fields
  * - menuOnFocus     open the suggestions as soon as such a field is focused,
@@ -42,21 +45,30 @@ export const AUTOFILL_COMMAND = 'autofill';
  * - askToSave       offer to save a login, or update a saved password, after
  *                   one is submitted
  * - askToSaveCards  offer to save a card after it is used at a checkout
+ * - passkeys        offer to keep passkeys, and to sign in with them
+ * - badge           show how many logins there are for a site on the toolbar
+ * - fillOnLoad      fill a sign-in form as the page opens. Off: a page that
+ *                   was broken into would be handed the password unasked.
  */
 export const AUTOFILL_PREF_DEFAULTS = Object.freeze({
   inlineMenu: true,
   menuOnFocus: true,
   askToSave: true,
   askToSaveCards: true,
+  passkeys: true,
+  badge: true,
+  fillOnLoad: false,
 });
 
 function normalizePrefs(raw) {
   const out = {};
-  for (const key of Object.keys(AUTOFILL_PREF_DEFAULTS)) out[key] = raw?.[key] !== false;
+  for (const [key, usual] of Object.entries(AUTOFILL_PREF_DEFAULTS)) {
+    out[key] = typeof raw?.[key] === 'boolean' ? raw[key] : usual;
+  }
   return out;
 }
 
-/** @returns {Promise<{ inlineMenu: boolean, menuOnFocus: boolean, askToSave: boolean, askToSaveCards: boolean }>} */
+/** @returns {Promise<Object<string, boolean>>} one entry per {@link AUTOFILL_PREF_DEFAULTS} */
 export async function getAutofillPrefs() {
   const stored = await browser.storage.local.get(AUTOFILL_PREFS_KEY);
   return normalizePrefs(stored?.[AUTOFILL_PREFS_KEY]);
@@ -81,8 +93,22 @@ function last4(number) {
   return digits.length >= 4 ? digits.slice(-4) : '';
 }
 
+/** What a fill can be of. Anything else a message says is read as a login. */
+const KINDS = new Set(['login', 'card', 'identity']);
+const kindOf = (payload) => (KINDS.has(payload?.kind) ? payload.kind : 'login');
+
 /** What the menu shows for an item. Never a secret. */
 function summarize(item) {
+  if (item.type === 'identity') {
+    const { firstName, lastName, email, address1 } = item.identity || {};
+    const person = [firstName, lastName].filter(Boolean).join(' ');
+    return {
+      id: item.id,
+      type: 'identity',
+      name: item.name || person || 'Identity',
+      subtitle: [person, email || address1].filter(Boolean).join(' · '),
+    };
+  }
   if (item.type === 'card') {
     const tail = last4(item.card?.number);
     const brand = item.card?.brand || 'Card';
@@ -103,6 +129,13 @@ function summarize(item) {
 
 /** Items of `kind` that may be filled on `pageUrl`, best first. */
 export function candidatesFor(items, kind, pageUrl) {
+  if (kind === 'identity') {
+    if (!isSecurePage(pageUrl)) return [];
+    return items
+      .filter((item) => item.type === 'identity')
+      .sort((a, b) => Number(Boolean(b.favorite)) - Number(Boolean(a.favorite)) ||
+        (a.name || '').localeCompare(b.name || ''));
+  }
   if (kind === 'card') {
     if (!isSecurePage(pageUrl)) return [];
     return items
@@ -131,13 +164,23 @@ export function frameUrl(sender) {
 
 /**
  * Matches for the frame that asked.
- * @param {{ kind: 'login'|'card' }} payload
+ * @param {{ kind: 'login'|'card'|'identity'|'new-password' }} payload
  * @param {browser.Runtime.MessageSender} sender
  */
 export async function queryForFrame(payload, sender) {
   const url = frameUrl(sender);
   if (!url) return { success: false, error: 'Not allowed' };
-  const kind = payload?.kind === 'card' ? 'card' : 'login';
+  if (payload?.kind === 'new-password') {
+    // Useful with the vault locked too: the question that saves it comes later.
+    if (!(await vaultExists())) return { success: true, kind: 'new-password', items: [] };
+    const password = generatePassword({ length: 20 });
+    return {
+      success: true,
+      kind: 'new-password',
+      items: [{ id: 'generate', type: 'generate', name: 'Use a strong password', subtitle: password }],
+    };
+  }
+  const kind = kindOf(payload);
 
   const res = await getUnlockedItems();
   if (!res.success) {
@@ -151,6 +194,7 @@ export async function queryForFrame(payload, sender) {
 
   const insecure = kind === 'card' && !isSecurePage(url);
   const matches = candidatesFor(res.items, kind, url).map(summarize);
+  if (kind === 'login') matches.unshift(...passkeyRowsFor(sender, res.items));
   return { success: true, kind, items: matches, insecure };
 }
 
@@ -194,13 +238,13 @@ export async function cardFrameAllowed(sender, payload) {
 
 /**
  * The values of one item, for the frame that asked, if it may have them.
- * @param {{ kind: 'login'|'card', itemId: string }} payload
+ * @param {{ kind: 'login'|'card'|'identity', itemId: string }} payload
  * @param {browser.Runtime.MessageSender} sender
  */
 export async function fillForFrame(payload, sender) {
   const url = frameUrl(sender);
   if (!url) return { success: false, error: 'Not allowed' };
-  const kind = payload?.kind === 'card' ? 'card' : 'login';
+  const kind = kindOf(payload);
   const itemId = payload?.itemId;
   if (!itemId) return { success: false, error: 'No item chosen' };
 
@@ -215,6 +259,9 @@ export async function fillForFrame(payload, sender) {
     if (kind === 'card') {
       return { success: false, error: 'Cards are only filled on secure (https) pages' };
     }
+    if (kind === 'identity') {
+      return { success: false, error: 'Identities are only filled on secure (https) pages' };
+    }
     const saved = savedHostOf(item);
     const here = parseUrl(url)?.host || 'this page';
     return {
@@ -226,9 +273,18 @@ export async function fillForFrame(payload, sender) {
     };
   }
 
-  if (kind === 'card' && !(await cardFrameAllowed(sender, payload))) {
-    return { success: false, error: 'Not filling a card into a frame from another site' };
+  if (kind !== 'login' && !(await cardFrameAllowed(sender, payload))) {
+    return { success: false, error: `Not filling ${kind === 'card' ? 'a card' : 'an identity'} into a frame from another site` };
   }
+  if (!isVerified(item)) {
+    return {
+      success: false,
+      reprompt: true,
+      error: 'This item asks for your vault password first. Fill it from the MarkSyncr toolbar button.',
+    };
+  }
+
+  if (kind === 'identity') return { success: true, kind, identity: { ...item.identity } };
 
   if (kind === 'card') {
     const { cardholderName, number, expMonth, expYear, code, brand } = item.card || {};
@@ -263,7 +319,7 @@ async function activeTab() {
 
 /**
  * Fill from the popup: an item the user picked, into the active tab.
- * @param {{ itemId: string, kind: 'login'|'card' }} payload
+ * @param {{ itemId: string, kind: 'login'|'card'|'identity' }} payload
  * @param {browser.Runtime.MessageSender} sender
  */
 export async function fillActiveTab(payload, sender) {
@@ -273,7 +329,7 @@ export async function fillActiveTab(payload, sender) {
   if (!tab?.id) return { success: false, error: 'No active tab' };
   return triggerInTab(tab.id, {
     itemId: payload?.itemId,
-    kind: payload?.kind === 'card' ? 'card' : 'login',
+    kind: kindOf(payload),
   });
 }
 
@@ -334,21 +390,59 @@ export async function offerCardInTop(sender) {
 
 /**
  * Which vault logins belong to the page in the active tab, for the popup's
- * "for this site" list. Ids only: the popup already holds the items.
+ * "for this site" list: ids, and a row for each without its secrets.
  */
 export async function matchesForActiveTab(sender) {
   if (!isExtensionPage(sender)) return { success: false, error: 'Not allowed' };
   const tab = await activeTab();
-  if (!tab?.id) return { success: true, host: '', ids: [] };
+  const none = { success: true, host: '', ids: [], rows: [] };
+  if (!tab?.id) return none;
   // The popup opening grants activeTab, which exposes the URL; where it does
   // not, the page's own content script is asked.
   const url = (typeof tab.url === 'string' && tab.url) || (await topFrameUrl(tab.id));
   const host = parseUrl(url)?.host || '';
-  if (!host) return { success: true, host: '', ids: [] };
+  if (!host) return none;
 
   const res = await getUnlockedItems();
   if (!res.success) return { success: false, locked: Boolean(res.locked), host, ids: [] };
-  return { success: true, host, ids: candidatesFor(res.items, 'login', url).map((item) => item.id) };
+  const found = candidatesFor(res.items, 'login', url);
+  return {
+    success: true,
+    host,
+    origin: new URL(url).origin,
+    ids: found.map((item) => item.id),
+    rows: found.map(rowOf),
+  };
+}
+
+/** Put the number of logins for a page on the toolbar button of its tab. */
+async function showCount(tabId, url) {
+  if (!browser.action?.setBadgeText) return;
+  const { badge } = await getAutofillPrefs();
+  const vault = badge ? await getUnlockedItems() : null;
+  const count = vault?.success ? candidatesFor(vault.items, 'login', url).length : 0;
+  try {
+    // The Shield counts what it blocked in the same place. A site with logins
+    // shows those; null gives the badge back to the Shield everywhere else.
+    if (count) await browser.action.setBadgeBackgroundColor?.({ tabId, color: '#2563eb' });
+    await browser.action.setBadgeText({ tabId, text: count ? String(count) : null });
+  } catch {
+    /* the tab closed */
+  }
+}
+
+/** A page opened, and its top frame says so. */
+function countForFrame(sender) {
+  const url = frameUrl(sender);
+  if (!url || sender.frameId) return Promise.resolve({ success: false });
+  return showCount(sender.tab.id, url).then(() => ({ success: true }));
+}
+
+/** The vault was unlocked, locked or changed: put the tab in view right. */
+export async function refreshBadge() {
+  const tab = await activeTab();
+  const url = tab?.id && (tab.url || (await topFrameUrl(tab.id)));
+  if (url) await showCount(tab.id, url);
 }
 
 /** "Unlock" in the in-field menu: open the popup where the vault unlocks. */
@@ -378,6 +472,8 @@ export function handleAutofillMessage(message, sender) {
       return openUnlock(sender);
     case 'AUTOFILL_ACTIVE_TAB':
       return fillActiveTab(message.payload, sender);
+    case 'AUTOFILL_COUNT':
+      return countForFrame(sender);
     case 'AUTOFILL_OFFER_IN_TOP':
       return offerCardInTop(sender);
     case 'AUTOFILL_ACTIVE_MATCHES':

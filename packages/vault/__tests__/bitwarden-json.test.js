@@ -273,7 +273,8 @@ describe('what a Bitwarden export holds beyond the basics', () => {
       byType: { login: 2, note: 1, card: 0, identity: 0, key: 0 },
       inFolders: 2,
       folderCount: 1,
-      passkeys: 1,
+      passkeys: 0,
+      passkeysSkipped: 1,
       attachments: 1,
       totp: 1,
     });

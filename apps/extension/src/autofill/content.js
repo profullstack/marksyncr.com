@@ -15,8 +15,8 @@
  *    and sends back the answer. It is told a host, a username, a card brand
  *    and last four digits; it is never handed the secret it reported.
  *
- * Nothing fills on page load and nothing fills or saves without a trusted user
- * action: clicks are ignored unless `event.isTrusted`, and the menu and the
+ * Nothing fills on page load unless that was switched on, and nothing else
+ * fills or saves without a trusted user action: clicks are ignored unless `event.isTrusted`, and the menu and the
  * question live in a closed shadow root the page cannot reach into. The page
  * can of course read a field after it is filled; that is what filling a form
  * means.
@@ -31,6 +31,10 @@ import {
   findCardFields,
   fillLogin,
   fillCard,
+  findIdentityFields,
+  findNewPasswordFields,
+  fillIdentity,
+  setFieldValue,
   isVisible,
   captureLogin,
   captureCard,
@@ -47,8 +51,16 @@ import {
   const BUTTON_SIZE = 20;
   const isTop = window === window.top;
 
-  /** Mirrors AUTOFILL_PREF_DEFAULTS in the background: all on unless turned off. */
-  const prefs = { inlineMenu: true, menuOnFocus: true, askToSave: true, askToSaveCards: true };
+  /** Mirrors AUTOFILL_PREF_DEFAULTS in the background. */
+  const DEFAULTS = {
+    inlineMenu: true,
+    menuOnFocus: true,
+    askToSave: true,
+    askToSaveCards: true,
+    badge: true,
+    fillOnLoad: false,
+  };
+  const prefs = { ...DEFAULTS };
 
   /** @type {{ host: HTMLElement, root: ShadowRoot, button: HTMLElement, menu: HTMLElement, bar: HTMLElement }|null} */
   let ui = null;
@@ -76,7 +88,9 @@ import {
   }
 
   function applyPrefs(stored) {
-    for (const key of Object.keys(prefs)) prefs[key] = stored?.[key] !== false;
+    for (const [key, usual] of Object.entries(DEFAULTS)) {
+      prefs[key] = typeof stored?.[key] === 'boolean' ? stored[key] : usual;
+    }
     if (!prefs.inlineMenu) hide();
   }
 
@@ -288,7 +302,8 @@ import {
       return;
     }
 
-    menu.append(el('div', 'head', anchorKind === 'card' ? 'Fill card' : 'Fill login'));
+    const heads = { card: 'Fill card', identity: 'Fill identity', 'new-password': 'New password' };
+    menu.append(el('div', 'head', heads[anchorKind] || 'Fill login'));
     for (const item of items) {
       const row = el('button', 'item');
       row.type = 'button';
@@ -296,8 +311,7 @@ import {
       row.append(el('span', 'name', item.name));
       if (item.subtitle) row.append(el('span', 'sub', item.subtitle));
       row.addEventListener('click', (e) => {
-        if (!e.isTrusted) return;
-        pick(item.id);
+        if (genuine(e)) pick(item);
       });
       menu.append(row);
     }
@@ -345,10 +359,46 @@ import {
     return node?.form || node?.closest?.('form') || node?.getRootNode?.() || document;
   }
 
-  async function pick(itemId) {
+  async function pick(item) {
+    const itemId = item.id;
     const field = anchor;
     const kind = anchorKind;
     if (!field) return;
+
+    if (item.type === 'passkey') {
+      const res = await send('PASSKEY_PICK', { id: itemId });
+      if (res?.success) closeMenu();
+      else note(res?.error || 'Could not use that passkey');
+      return;
+    }
+
+    if (kind === 'new-password') {
+      const fields = findNewPasswordFields(field) || [field];
+      suppressUntil = Date.now() + 1500;
+      for (const node of fields) {
+        everPassword.add(node);
+        setFieldValue(node, item.subtitle);
+      }
+      // The person chose it, so it is theirs to be asked about saving.
+      typedLogin = true;
+      filledScopes.add(scopeFor(field));
+      closeMenu();
+      return;
+    }
+
+    if (kind === 'identity') {
+      const res = await send('AUTOFILL_FILL', { kind, itemId, direct: true });
+      if (!res?.success) {
+        note(res?.error || 'Could not fill that identity');
+        return;
+      }
+      const fields = findIdentityFields(field);
+      suppressUntil = Date.now() + 1500;
+      if (fields) fillIdentity(fields, res.identity);
+      filledScopes.add(scopeFor(field));
+      closeMenu();
+      return;
+    }
 
     if (kind === 'card') {
       // The card fills in every frame that holds a part of the form.
@@ -390,13 +440,14 @@ import {
   let typedCard = false;
   const typedInto = new WeakSet();
 
-  /** The login or card context of a field, or null. */
+  /** What a field could be filled with: one of the query kinds, or null. */
   function contextOf(field) {
     const kind = classifyField(field);
-    if (!kind) return null;
     if (CARD_KINDS.includes(kind)) return findCardFields(field) ? 'card' : null;
     if (kind === 'password') everPassword.add(field);
-    return findLoginFields(field) ? 'login' : null;
+    if (kind && findLoginFields(field)) return 'login';
+    if (kind === 'password') return findNewPasswordFields(field) ? 'new-password' : null;
+    return findIdentityFields(field) ? 'identity' : null;
   }
 
   /** A frame too small to show a menu in: a processor's one-field iframe. */
@@ -897,6 +948,31 @@ import {
     return null;
   }
 
+  /** A name-and-address form, when nothing in one is focused. */
+  function pageIdentityFields() {
+    const active = document.activeElement;
+    return (
+      (active && findIdentityFields(active)) || findIdentityFields(null, { root: document })
+    );
+  }
+
+  /** Fill a sign-in form as the page opens, for those who switched that on. */
+  async function fillOnLoad() {
+    if (!prefs.fillOnLoad || !isTop) return;
+    const found = pageLoginFields();
+    if (!found?.fields.password || found.fields.password.value) return;
+    const res = await send('AUTOFILL_QUERY', { kind: 'login' });
+    const best = (res?.items || []).find((item) => item.type === 'login');
+    if (!best) return;
+    const fill = await send('AUTOFILL_FILL', { kind: 'login', itemId: best.id });
+    // The person may have started typing while this was being fetched.
+    if (!fill?.success || found.fields.password.value) return;
+    if (found.fields.username?.value) return;
+    suppressUntil = Date.now() + 1500;
+    fillLogin(found.fields, fill.login);
+    filledScopes.add(scopeFor(found.field));
+  }
+
   function pageCardFields() {
     const active = document.activeElement;
     return (
@@ -906,6 +982,15 @@ import {
   }
 
   async function onTrigger(message) {
+    if (message.kind === 'identity') {
+      const fields = pageIdentityFields();
+      if (!fields) return null;
+      const res = await send('AUTOFILL_FILL', { kind: 'identity', itemId: message.itemId });
+      if (!res?.success) return { success: false, error: res?.error || 'Could not fill that identity' };
+      suppressUntil = Date.now() + 1500;
+      return { success: true, filled: fillIdentity(fields, res.identity) };
+    }
+
     if (message.kind === 'card') {
       const fields = pageCardFields();
       if (!fields) return null;
@@ -927,7 +1012,7 @@ import {
       // The shortcut: fill the only match, or show the menu to choose.
       const res = await send('AUTOFILL_QUERY', { kind: 'login' });
       const items = res?.items || [];
-      if (res?.locked || items.length !== 1) {
+      if (res?.locked || items.length !== 1 || items[0].type !== 'login') {
         anchor = found.field;
         anchorKind = 'login';
         ensureUi();
@@ -975,7 +1060,8 @@ import {
 
     // Answer only from a frame that has something to fill; staying silent lets
     // the frame that does answer the popup.
-    const hasForm = message.kind === 'card' ? pageCardFields() : pageLoginFields();
+    const formFor = { card: pageCardFields, identity: pageIdentityFields };
+    const hasForm = (formFor[message.kind] || pageLoginFields)();
     if (!hasForm) return false;
     onTrigger(message)
       .then((res) => sendResponse(res || { success: false, error: 'Nothing to fill here' }))
@@ -994,6 +1080,8 @@ import {
     .catch(() => {})
     .then(() => {
       pageReady();
+      if (isTop && prefs.badge) send('AUTOFILL_COUNT');
+      fillOnLoad().catch(() => {});
       // A sign-in page usually focuses its first field before this script
       // runs, so that focus was never seen. Treat it as one now.
       const active = deepActiveElement();

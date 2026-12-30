@@ -63,9 +63,13 @@ vi.mock('../src/lib/vault-api.js', () => ({
     serverRef.meta = meta;
     return true;
   }),
-  fetchVaultItems: vi.fn(async ({ trash } = {}) =>
-    serverRef.items.filter((row) => Boolean(row.deleted_at) === Boolean(trash))
-  ),
+  fetchVaultItems: vi.fn(async ({ trash, since, onServerTime } = {}) => {
+    onServerTime?.(new Date().toISOString());
+    return serverRef.items
+      .filter((row) => Boolean(row.deleted_at) === Boolean(trash))
+      .filter((row) => !since || !row.updated_at || row.updated_at > since)
+      .map((row) => ({ ...row }));
+  }),
   createVaultItem: vi.fn(async (row) => {
     // Mirrors the real route: the id is chosen by the client, so a second
     // create of the same id is a 409 rather than a duplicate row. Import
@@ -102,11 +106,25 @@ vi.mock('../src/lib/vault-api.js', () => ({
     const existing = serverRef.items.find((r) => r.id === id);
     if (!existing) return false;
     existing.deleted_at = action === 'trash' ? new Date().toISOString() : null;
+    existing.revision += 1;
     return true;
   }),
   deleteVaultItem: vi.fn(async (id) => {
     serverRef.items = serverRef.items.filter((r) => r.id !== id);
     return true;
+  }),
+}));
+
+// The copy on this device, which outlives a worker restart.
+const { diskRef } = vi.hoisted(() => ({ diskRef: {} }));
+vi.mock('../src/lib/vault-disk.js', () => ({
+  readVaultCopy: vi.fn(async () => diskRef.copy),
+  writeVaultCopy: vi.fn(async (sealed) => {
+    diskRef.copy = sealed;
+  }),
+  readVaultMeta: vi.fn(async () => diskRef.meta),
+  writeVaultMeta: vi.fn(async (meta) => {
+    diskRef.meta = meta;
   }),
 }));
 
@@ -124,6 +142,8 @@ beforeEach(() => {
   alarmRef.alarms = {};
   serverRef.meta = null;
   serverRef.items = [];
+  delete diskRef.copy;
+  delete diskRef.meta;
 });
 
 describe('setup and unlock', () => {
@@ -705,4 +725,194 @@ describe('whether there is a vault at all', () => {
       vi.useRealTimers();
     }
   });
+});
+
+describe('the copy on this device', () => {
+  const PASSKEY = { credentialId: 'pk-1', keyValue: 'k', rpId: 'a.test' };
+  const login = (mod, name, extra = {}) =>
+    mod.buildItem('login', {
+      name,
+      login: { username: name, password: 'hunter2', uris: [], ...extra },
+    });
+  const api = async () => import('../src/lib/vault-api.js');
+  const settled = () => vi.waitFor(() => expect(diskRef.copy).toBeDefined());
+  const openTexts = () => new TextDecoder().decode(diskRef.copy.ciphertext);
+
+  async function vaultWith(...names) {
+    const mod = await loadModule();
+    await mod.setupVault(PASSWORD);
+    for (const name of names) await mod.saveItem(login(mod, name));
+    await mod.getUnlockedItems();
+    await settled();
+    return mod;
+  }
+
+  it('answers after a worker restart without asking the server for the vault', async () => {
+    await vaultWith('One', 'Two');
+    expect(openTexts()).not.toContain('hunter2');
+
+    const restarted = await loadModule();
+    const { fetchVaultItems } = await api();
+    fetchVaultItems.mockClear();
+    const res = await restarted.getUnlockedItems();
+    expect(res.items.map((item) => item.name)).toEqual(['One', 'Two']);
+    // Only what changed since is asked for, and nobody waited for that.
+    expect(fetchVaultItems.mock.calls.every(([ask]) => ask.since)).toBe(true);
+  }, 30_000);
+
+  it('has an item that was saved the moment before locking', async () => {
+    const mod = await vaultWith('One');
+    await mod.saveItem(login(mod, 'Just now'));
+    await mod.lockVault();
+    await mod.unlock(PASSWORD);
+    expect((await mod.getUnlockedItems()).items.map((i) => i.name)).toEqual(['Just now', 'One']);
+  }, 30_000);
+
+  it('does not answer a later question with a sync that began before it', async () => {
+    const mod = await vaultWith('One');
+    const { fetchVaultItems } = await api();
+    let release;
+    const slow = new Promise((resolve) => (release = resolve));
+    fetchVaultItems.mockImplementationOnce(async () => {
+      await slow;
+      return [];
+    });
+    mod.invalidateItemCache();
+    const first = mod.getUnlockedItems();
+    // Written elsewhere while that sync was already on its way.
+    const { encryptItem } = await import('@marksyncr/vault');
+    const key = Uint8Array.from(atob(sessionRef.data['vault-user-key']), (c) => c.charCodeAt(0));
+    serverRef.items.push({ ...(await encryptItem(key, login(mod, 'Late'))), revision: 1 });
+    mod.invalidateItemCache();
+    const second = mod.getUnlockedItems();
+    release();
+    await first;
+    expect((await second).items.map((i) => i.name)).toEqual(['Late', 'One']);
+  }, 30_000);
+
+  it('brings itself up to date by asking only for what changed', async () => {
+    const mod = await vaultWith('One', 'Two', 'Three');
+    const { items } = await mod.getUnlockedItems();
+    const id = (name) => items.find((item) => item.name === name).id;
+
+    // Another device: one edited, one trashed, one added.
+    const { encryptItem } = await import('@marksyncr/vault');
+    const key = Uint8Array.from(atob(sessionRef.data['vault-user-key']), (c) => c.charCodeAt(0));
+    const row = (name) => serverRef.items.find((r) => r.id === id(name));
+    Object.assign(row('One'), await encryptItem(key, { ...items[0], id: id('One'), name: 'Uno' }), {
+      revision: 2,
+    });
+    Object.assign(row('Two'), { deleted_at: 'now', revision: 2 });
+    serverRef.items.push({ ...(await encryptItem(key, login(mod, 'Four'))), revision: 1 });
+
+    const { fetchVaultItems } = await api();
+    fetchVaultItems.mockClear();
+    mod.invalidateItemCache();
+    const res = await mod.getUnlockedItems();
+    expect(res.items.map((item) => item.name)).toEqual(['Four', 'Three', 'Uno']);
+    expect(fetchVaultItems.mock.calls.every(([ask]) => ask.since)).toBe(true);
+  }, 30_000);
+
+  it('keeps what was just saved when a sync that began earlier comes back', async () => {
+    const mod = await vaultWith('One');
+    const { items } = await mod.getUnlockedItems();
+    const { fetchVaultItems } = await api();
+    const before = serverRef.items.map((r) => ({ ...r }));
+    let release;
+    const held = new Promise((resolve) => (release = resolve));
+    fetchVaultItems.mockImplementationOnce(async () => {
+      await held;
+      return before;
+    });
+    mod.invalidateItemCache();
+    const syncing = mod.getUnlockedItems();
+    await mod.saveItem({ ...items[0], name: 'Renamed' });
+    release();
+    await syncing;
+    expect((await mod.getUnlockedItems()).items.map((i) => i.name)).toEqual(['Renamed']);
+  }, 30_000);
+
+  it('opens, and unlocks, with the server away', async () => {
+    const mod = await vaultWith('One');
+    await mod.lockVault();
+    const { fetchVaultMeta, fetchVaultItems } = await api();
+    fetchVaultMeta.mockResolvedValue(null);
+    fetchVaultItems.mockRejectedValue(new Error('offline'));
+    try {
+      expect(await mod.getVaultStatus()).toMatchObject({ success: true, exists: true, unlocked: false });
+      expect((await mod.unlock('wrong')).success).toBe(false);
+      expect((await mod.unlock(PASSWORD)).success).toBe(true);
+      expect((await mod.getUnlockedItems()).items).toHaveLength(1);
+    } finally {
+      fetchVaultMeta.mockImplementation(async () =>
+        serverRef.meta ? { exists: true, meta: serverRef.meta } : { exists: false, meta: null }
+      );
+      fetchVaultItems.mockImplementation(async ({ trash } = {}) =>
+        serverRef.items.filter((r) => Boolean(r.deleted_at) === Boolean(trash))
+      );
+    }
+  }, 30_000);
+
+  it('never says "no vault" when it could not ask', async () => {
+    const mod = await loadModule();
+    const { fetchVaultMeta } = await api();
+    fetchVaultMeta.mockResolvedValueOnce(null);
+    expect((await mod.getVaultStatus()).success).toBe(false);
+  });
+
+  it("ignores another account's copy", async () => {
+    await vaultWith('Mine');
+    const copy = diskRef.copy;
+    serverRef.meta = null;
+    serverRef.items = [];
+    sessionRef.data = {};
+    const mod = await loadModule();
+    await mod.setupVault('somebody-else');
+    diskRef.copy = copy;
+    expect((await mod.getUnlockedItems()).items).toEqual([]);
+  }, 30_000);
+
+  it('asks for the password again for an item set to ask', async () => {
+    const mod = await loadModule();
+    await mod.setupVault(PASSWORD);
+    const { item } = await mod.saveItem({ ...login(mod, 'Bank'), reprompt: 1 });
+    expect(await mod.getItem(item.id)).toMatchObject({ success: false, reprompt: true });
+    expect((await mod.verifyPassword('wrong', item.id)).success).toBe(false);
+    expect((await mod.getItem(item.id)).success).toBe(false);
+    expect((await mod.verifyPassword(PASSWORD, item.id)).success).toBe(true);
+    expect((await mod.getItem(item.id)).item.login.password).toBe('hunter2');
+  }, 30_000);
+
+  it('adds passkeys and folders to logins an earlier import left without them', async () => {
+    const mod = await vaultWith('One', 'Two');
+    const { items } = await mod.getUnlockedItems();
+    const changedHere = { ...items[0], notes: 'written here' };
+    await mod.saveItem(changedHere);
+
+    const res = await mod.importItems([
+      // By id, with a stale password that must not win.
+      {
+        ...items[0],
+        folder: 'Work',
+        login: { ...items[0].login, password: 'old', fido2Credentials: [PASSKEY] },
+      },
+      // The same login under another id, as a CSV import would have left it.
+      { ...login(mod, 'Two', { fido2Credentials: [PASSKEY] }) },
+      login(mod, 'New'),
+    ]);
+    expect(res).toMatchObject({ success: true, imported: 1, updated: 2, already: 0 });
+
+    const { items: now } = await mod.listItems();
+    expect(now.map((item) => item.name)).toEqual(['New', 'One', 'Two']);
+    expect(now[1]).toMatchObject({
+      folder: 'Work',
+      notes: 'written here',
+      login: { password: 'hunter2', fido2Credentials: [PASSKEY] },
+    });
+    expect(now[2].login.fido2Credentials).toEqual([PASSKEY]);
+
+    // Once more changes nothing.
+    const again = await mod.importItems(now);
+    expect(again).toMatchObject({ imported: 0, updated: 0, already: 3 });
+  }, 30_000);
 });

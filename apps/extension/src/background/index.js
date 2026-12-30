@@ -28,6 +28,10 @@ import {
   trashItem as trashVaultItem,
   restoreItem as restoreVaultItem,
   destroyItem as destroyVaultItem,
+  queryItems as queryVaultItems,
+  getItem as getVaultItem,
+  verifyPassword as verifyVaultPassword,
+  invalidateItemCache,
   importItems as importVaultItems,
   getImportProgress as getVaultImportProgress,
   sourceTokensForSync,
@@ -41,7 +45,13 @@ import {
   removeAllowlistDomain,
   syncAdblockFromCloud,
 } from './adblock.js';
-import { handleAutofillMessage, initAutofill } from './autofill.js';
+import {
+  handleAutofillMessage,
+  initAutofill,
+  isExtensionPage,
+  refreshBadge,
+} from './autofill.js';
+import { handlePasskeyMessage, initPasskeys } from './passkeys.js';
 import {
   handleAutofillSaveMessage,
   initAutofillSave,
@@ -3603,8 +3613,16 @@ browser.runtime.onMessage.addListener((message, sender) => {
 
   // Autofill messages carry their own sender checks (see ./autofill.js).
   const autofill =
-    handleAutofillMessage(message, sender) || handleAutofillSaveMessage(message, sender);
+    handleAutofillMessage(message, sender) ||
+    handleAutofillSaveMessage(message, sender) ||
+    handlePasskeyMessage(message, sender);
   if (autofill) return autofill;
+
+  // The vault answers our own pages only. A content script runs in every web
+  // page's process, and has no business asking for the vault's contents.
+  if (message.type?.startsWith('VAULT_') && !isExtensionPage(sender)) {
+    return Promise.resolve({ success: false, error: 'Not allowed' });
+  }
 
   switch (message.type) {
     case 'SYNC_BOOKMARKS':
@@ -3693,14 +3711,21 @@ browser.runtime.onMessage.addListener((message, sender) => {
       return setupVault(message.payload?.password);
 
     case 'VAULT_UNLOCK':
-      return unlockVaultSession(message.payload?.password);
+      return unlockVaultSession(message.payload?.password).then((res) => {
+        if (res.success) refreshBadge().catch(() => {});
+        return res;
+      });
 
     case 'VAULT_LOCK':
       // Locking by hand means "forget what you are holding": that includes a
       // login or card typed a moment ago and not yet saved.
       return forgetAllPending()
         .catch(() => {})
-        .then(() => lockVault());
+        .then(() => lockVault())
+        .then((res) => {
+          refreshBadge().catch(() => {});
+          return res;
+        });
 
     case 'VAULT_RECOVER':
       return recoverVault(message.payload?.recoveryKey, message.payload?.newPassword);
@@ -3710,6 +3735,23 @@ browser.runtime.onMessage.addListener((message, sender) => {
 
     case 'VAULT_LIST':
       return message.payload?.trash ? listVaultItems({ trash: true }) : getUnlockedItems();
+
+    case 'VAULT_QUERY':
+      return queryVaultItems(message.payload || {});
+
+    case 'VAULT_GET_ITEM':
+      return getVaultItem(message.payload?.id);
+
+    case 'VAULT_VERIFY':
+      return verifyVaultPassword(message.payload?.password, message.payload?.id);
+
+    case 'VAULT_SYNC':
+      invalidateItemCache();
+      return getUnlockedItems().then(({ success, error, items }) => ({
+        success,
+        error,
+        total: items?.length,
+      }));
 
     case 'VAULT_SAVE_ITEM': {
       const { type, fields, existing } = message.payload || {};
@@ -3784,6 +3826,7 @@ initBlockedLog();
 initVaultSession();
 initAutofill();
 initAutofillSave();
+initPasskeys();
 
 // Alarm handler - registered synchronously for Firefox MV3 compatibility
 browser.alarms.onAlarm.addListener(async (alarm) => {

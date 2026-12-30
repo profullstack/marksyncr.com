@@ -12,6 +12,10 @@ import {
   fillCard,
   formatExpiry,
   isVisible,
+  classifyIdentity,
+  findIdentityFields,
+  fillIdentity,
+  findNewPasswordFields,
 } from '../src/autofill/fields.js';
 
 const visible = (el) => !el.hidden && el.type !== 'hidden' && !el.disabled;
@@ -410,5 +414,57 @@ describe('captureCard', async () => {
   it('is null where there is no card, and skips hidden and empty fields', () => {
     document.body.innerHTML = `<input name="q"><input autocomplete="cc-number"><input autocomplete="cc-csc" hidden value="999">`;
     expect(captureCard(document, opts)).toBeNull();
+  });
+});
+
+describe('a name and address form', () => {
+  const ADDRESS = `<form>
+    <input id="fn" name="firstName"><input id="ln" name="last_name">
+    <input id="em" type="email" name="email">
+    <input id="a1" name="address1"><input id="a2" name="address2" placeholder="Apartment, suite">
+    <input id="ct" name="city"><input id="zp" name="postal_code">
+    <select id="co" name="country"><option value="">Choose</option><option value="US">United States</option><option value="PL">Poland</option></select>
+  </form>`;
+
+  it('is recognised field by field', () => {
+    document.body.innerHTML = ADDRESS;
+    const kinds = ['fn', 'ln', 'em', 'a1', 'a2', 'ct', 'zp', 'co'].map((id) =>
+      classifyIdentity($(`#${id}`))
+    );
+    expect(kinds).toEqual([
+      'firstName', 'lastName', 'email', 'address1', 'address2', 'city', 'postalCode', 'country',
+    ]);
+  });
+
+  it('is filled, leaving alone what is already there', () => {
+    document.body.innerHTML = ADDRESS;
+    $('#ct').value = 'Typed';
+    const fields = findIdentityFields($('#fn'), { isVisible: visible });
+    fillIdentity(fields, {
+      firstName: 'Ada', lastName: 'L', email: 'a@b.test', address1: '1 Way', city: 'X',
+      postalCode: '95032', country: 'Poland',
+    });
+    expect($('#fn').value).toBe('Ada');
+    expect($('#zp').value).toBe('95032');
+    expect($('#ct').value).toBe('Typed');
+    expect($('#co').value).toBe('PL');
+    expect($('#a2').value).toBe('');
+  });
+
+  it('is not a newsletter box, a search page or a card form', () => {
+    document.body.innerHTML = `<form><input id="e" type="email" name="email"></form>`;
+    expect(findIdentityFields($('#e'), { isVisible: visible })).toBeNull();
+    document.body.innerHTML = `<form><input id="n" autocomplete="cc-name"><input autocomplete="cc-number"><input autocomplete="cc-exp"></form>`;
+    expect(findIdentityFields($('#n'), { isVisible: visible })).toBeNull();
+  });
+});
+
+describe('where a new password goes', () => {
+  it('is both boxes marked new, and never the current one', () => {
+    document.body.innerHTML = `<form><input id="c" type="password" autocomplete="current-password">
+      <input id="n" type="password" autocomplete="new-password"><input id="a" type="password" autocomplete="new-password"></form>`;
+    const fields = findNewPasswordFields($('#n'), { isVisible: visible });
+    expect(fields.map((el) => el.id)).toEqual(['n', 'a']);
+    expect(findNewPasswordFields($('#c'), { isVisible: visible })).toBeNull();
   });
 });

@@ -85,12 +85,17 @@ export function describeImport(parsed) {
   const summary = parsed?.summary;
   if (summary?.inFolders) {
     notes.push(
-      `${count(summary.inFolders, ['item was', 'items were'])} in ${count(summary.folderCount || 0, ['folder', 'folders'])}. Folders are not brought over; the items are.`
+      `${count(summary.inFolders, ['item keeps its folder', 'items keep their folders'])} (${count(summary.folderCount || 0, ['folder', 'folders'])}).`
     );
   }
   if (summary?.passkeys) {
     notes.push(
-      `${count(summary.passkeys, ['login has', 'logins have'])} a passkey. A passkey cannot be moved between password managers in a file, so keep it in Bitwarden or make a new one on that site. The rest of each login is imported.`
+      `${count(summary.passkeys, ['login has', 'logins have'])} a passkey, which will work from MarkSyncr. A login you imported before gets its passkey added.`
+    );
+  }
+  if (summary?.passkeysSkipped) {
+    notes.push(
+      `${count(summary.passkeysSkipped, ['login has a passkey', 'logins have a passkey'])} that could not be read. The rest of each login is imported.`
     );
   }
   if (summary?.attachments) {
@@ -103,7 +108,7 @@ export function describeImport(parsed) {
   }
   if (summary?.reprompt) {
     notes.push(
-      `${count(summary.reprompt, ['item was', 'items were'])} set to ask for your master password again before being shown. MarkSyncr does not do that yet: once the vault is unlocked, they open like any other.`
+      `${count(summary.reprompt, ['item was', 'items were'])} set to ask for your master password again. They will ask for your vault password here.`
     );
   }
   if (summary?.totp) {
@@ -361,6 +366,7 @@ export function VaultImport() {
         finish({
           imported: res.job.imported,
           already: res.job.already || 0,
+          updated: res.job.updated || 0,
           failed: res.job.failed || 0,
           failures: res.job.failures || [],
         });
@@ -397,6 +403,7 @@ export function VaultImport() {
       finish({
         imported: res.imported,
         already: res.already || 0,
+        updated: res.updated || 0,
         failed: res.failures?.length || 0,
         failures: res.failures || [],
       });
@@ -633,6 +640,7 @@ export function VaultImport() {
           </div>
           <p className="mt-2 text-sm text-slate-600">
             {job.done} of {job.total} — {job.imported} imported
+            {job.updated ? `, ${job.updated} updated` : ''}
             {job.already ? `, ${job.already} already present` : ''}
             {job.failed ? `, ${job.failed} failed` : ''}. You can leave this page open; the import
             continues in the background.
@@ -649,6 +657,7 @@ export function VaultImport() {
         >
           <p className="font-medium">
             Imported {done.imported}
+            {done.updated ? `, added passkeys or folders to ${done.updated} you already had` : ''}
             {done.already ? `, ${done.already} already in the vault` : ''}
             {done.failed ? `, ${done.failed} failed` : ''}.
           </p>

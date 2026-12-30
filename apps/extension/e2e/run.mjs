@@ -14,7 +14,17 @@
  * Chrome does not. Not part of `bun test`: it needs a browser binary.
  */
 
-import { createCipheriv, createHmac, pbkdf2Sync, randomBytes } from 'node:crypto';
+import {
+  createCipheriv,
+  createHash,
+  createHmac,
+  createPublicKey,
+  generateKeyPairSync,
+  pbkdf2Sync,
+  randomBytes,
+  randomUUID,
+  verify,
+} from 'node:crypto';
 import { mkdtempSync, existsSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -811,10 +821,13 @@ try {
         timeout: 20000,
       });
       check(
-        'says folders are not carried',
-        await page.hasText('1 item was in 1 folder. Folders are not brought over')
+        'says the folder is kept',
+        await page.hasText('1 item keeps its folder (1 folder).')
       );
-      check('says the passkey stays behind', await page.hasText('1 login has a passkey'));
+      check(
+        'says a passkey with no key in it could not be read',
+        await page.hasText('1 login has a passkey that could not be read')
+      );
       check(
         'says custom fields and the authenticator key are kept',
         (await page.hasText('2 custom fields are kept.')) &&
@@ -942,13 +955,13 @@ try {
       check('the popup shows the imported login', await popup.hasText('hana@example.com'));
       await shot(popup, 'popup-vault');
 
-      await popup.clickText('button', 'Autofill');
+      await popup.clickText('button', 'Settings');
       await until(() => popup.hasText('Ask to save new logins and changed passwords'), {
         what: 'the switches',
       });
       check(
-        'the popup has all four switches',
-        (await popup.eval('document.querySelectorAll("input[type=checkbox]").length')) === 4
+        'the popup has every switch',
+        (await popup.eval('document.querySelectorAll("input[type=checkbox]").length')) === 7
       );
       await shot(popup, 'popup-autofill-switches');
 
@@ -1242,9 +1255,14 @@ try {
     const popupUrl = `chrome-extension://${EXTENSION_ID}/popup/index.html`;
     const shows = (page, text) =>
       page.eval(`document.body.innerText.includes(${JSON.stringify(text)})`);
-    /** Lock and unlock, which also drops whatever the background had loaded. */
+    /** Lock and unlock on a device with no copy of the vault, as on a first sign-in. */
     const reopen = async () => {
       await tell({ type: 'VAULT_LOCK' });
+      await sleep(500);
+      await ext.eval(`new Promise((done) => {
+        const gone = indexedDB.deleteDatabase('marksyncr-vault');
+        gone.onsuccess = gone.onerror = gone.onblocked = done;
+      }).then(() => true)`);
       await tell({ type: 'VAULT_UNLOCK', payload: { password: MASTER } });
     };
 
@@ -1298,6 +1316,349 @@ try {
     await until(() => shows(failing, 'slow.example.test'), { what: 'the items after a retry' });
     check('trying again brings the items back', true);
     await failing.close();
+  });
+
+  /** Stop the background worker, as the browser does after half a minute idle. */
+  const stopWorker = async () => {
+    const { targetInfos } = await cdp.send('Target.getTargets');
+    const worker = targetInfos.find((t) => t.type === 'service_worker' && t.url.includes(EXTENSION_ID));
+    if (worker) await cdp.send('Target.closeTarget', { targetId: worker.targetId });
+    await sleep(300);
+    return Boolean(worker);
+  };
+  const popupUrl = `chrome-extension://${EXTENSION_ID}/popup/index.html`;
+
+  await scenario('A vault of nine thousand opens at once, and stays unlocked', async () => {
+    const many = Array.from({ length: 9000 }, (_, i) => ({
+      v: 1,
+      id: randomUUID(),
+      type: 'login',
+      name: `Bulk ${String(i).padStart(4, '0')}`,
+      favorite: false,
+      notes: '',
+      login: {
+        username: `bulk${i}@example.com`,
+        password: `bulk-password-${i}`,
+        totp: '',
+        uris: [{ uri: `https://bulk${i}.example.org`, match: 'domain' }],
+      },
+      history: [],
+    }));
+    await tell({ type: 'VAULT_IMPORT', payload: { items: many } });
+    await until(async () => (await tell({ type: 'VAULT_IMPORT_PROGRESS' })).job?.running === false, {
+      what: 'the import',
+      timeout: 60000,
+    });
+    await tell({ type: 'VAULT_SYNC' });
+    await sleep(1500);
+
+    check('the worker was stopped', await stopWorker());
+    const before = server.state.rowsSent;
+    // Everything a slow connection would hold up.
+    server.state.itemsDelayMs = 5000;
+    const popup = await Page.open(cdp);
+    await popup.send('Page.addScriptToEvaluateOnNewDocument', {
+      source: `localStorage.setItem('marksyncr-popup-tab', 'vault');
+        new MutationObserver(() => {
+          if (!window.shownAt && document.body?.innerText.includes('Bulk 0000')) window.shownAt = performance.now();
+        }).observe(document, { subtree: true, childList: true, characterData: true });`,
+    });
+    await popup.goto(popupUrl);
+    const shownAt = await until(() => popup.eval('window.shownAt'), { what: 'the list', timeout: 10000 });
+    console.log(`    list on screen after ${Math.round(shownAt)} ms, from a stopped worker`);
+    check('the list is on screen within a second and a half', shownAt < 1500, `${shownAt} ms`);
+    check('without asking for the password again', !(await popup.hasText('Unlock your vault')));
+    check('and without downloading the vault again', server.state.rowsSent - before < 100);
+    await shot(popup, 'vault-all-items');
+    server.state.itemsDelayMs = 0;
+    await popup.close();
+  });
+
+  await scenario('The vault opens on the logins for the site', async () => {
+    const site = await Page.open(cdp, 'https://bulk42.example.org/login');
+    const popup = await Page.open(cdp, popupUrl);
+    await cdp.send('Target.activateTarget', { targetId: site.targetId });
+    await popup.goto(popupUrl);
+    await until(() => popup.hasText('bulk42.example.org (1)'), { what: 'the site tab' });
+    await until(() => popup.hasText('Bulk 0042'), { what: 'the login' });
+    check('only that site is listed', !(await popup.hasText('Bulk 0000')));
+    await shot(popup, 'vault-this-site');
+    check(
+      'and its toolbar button counts one',
+      (await until(
+        () =>
+          ext.eval(`chrome.tabs.query({}).then(async (tabs) => {
+            const texts = await Promise.all(tabs.map((t) => chrome.action.getBadgeText({ tabId: t.id })));
+            return texts.filter(Boolean).join();
+          })`),
+        { what: 'the badge' }
+      )) === '1'
+    );
+    check(
+      'the popup holds no password it was not asked for',
+      !(await popup.eval('document.documentElement.outerHTML')).includes('bulk-password')
+    );
+    await popup.click('[role=tab]:nth-child(2)');
+    await until(() => popup.hasText('Bulk 0000'), { what: 'all items' });
+    check('all of them are one press away', true);
+
+    await cdp.send('Target.activateTarget', { targetId: site.targetId });
+    await site.goto('https://nothing-saved.example.test/login');
+    await popup.goto(popupUrl);
+    await until(() => popup.hasText('No logins saved for nothing-saved.example.test.'), {
+      what: 'the empty site',
+    });
+    await popup.clickText('button', 'Add a login for nothing-saved.example.test');
+    check(
+      'a new login starts with the site filled in',
+      (await until(() => popup.eval('document.querySelector("[aria-label=\\"Website 1\\"]")?.value'), {
+        what: 'the editor',
+      })) === 'https://nothing-saved.example.test'
+    );
+    await popup.close();
+    await site.close();
+  });
+
+  await scenario('Passkeys: made, used and brought over from Bitwarden', async () => {
+    const b64u = (data) => Buffer.from(data).toString('base64url');
+    const raw = (text) => Buffer.from(text, 'base64url');
+    const sha = (data) => createHash('sha256').update(data).digest();
+    const askWindow = async () => {
+      const target = await until(
+        async () =>
+          (await cdp.send('Target.getTargets')).targetInfos.find((t) =>
+            t.url.startsWith(`chrome-extension://${EXTENSION_ID}/passkey/`)
+          ),
+        { what: 'the passkey window' }
+      );
+      const page = await Page.attach(cdp, target.targetId);
+      await until(() => page.eval('Boolean(document.querySelector("main"))'), { what: 'the question' });
+      return page;
+    };
+    const outcome = (page) => until(() => page.eval('window.outcome'), { what: 'the answer' });
+    /** What a site's server checks before letting someone in. */
+    const signedBy = (key, got, challenge, rpId, origin) => {
+      const client = JSON.parse(raw(got.response.clientDataJSON));
+      const auth = raw(got.response.authenticatorData);
+      return (
+        client.type === 'webauthn.get' &&
+        client.challenge === challenge &&
+        client.origin === origin &&
+        auth.subarray(0, 32).equals(sha(rpId)) &&
+        (auth[32] & 5) === 5 &&
+        verify(
+          'sha256',
+          Buffer.concat([auth, sha(raw(got.response.clientDataJSON))]),
+          key,
+          raw(got.response.signature)
+        )
+      );
+    };
+
+    const origin = 'https://keys.keyshop.test';
+    const page = await Page.open(cdp, `${origin}/passkey`);
+    check(
+      'the site is told passkeys can be kept here',
+      await page.eval('PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()')
+    );
+
+    // Making one.
+    await page.eval(`register('${b64u('reg-1')}', 'keyshop.test')`);
+    let ask = await askWindow();
+    await until(() => ask.hasText('Save a passkey'), { what: 'the save question' });
+    check('the window names the site and the account', await ask.hasText('keys.keyshop.test as lee@example.com'));
+    await shot(ask, 'passkey-save');
+    await ask.clickText('button', 'Save passkey').catch((err) => {
+      if (!/closed|detached/i.test(err.message)) throw err;
+    });
+    const made = await outcome(page);
+    check('the site gets a registration', Boolean(made.response?.attestationObject), JSON.stringify(made));
+    check(
+      'of the type it expects',
+      await page.eval(
+        `last instanceof PublicKeyCredential && last.response instanceof AuthenticatorAttestationResponse
+          && last.rawId instanceof ArrayBuffer && last.getClientExtensionResults().credProps.rk === true`
+      )
+    );
+    const key = createPublicKey({ key: raw(made.response.publicKey), type: 'spki', format: 'der' });
+    const kept = (await vaultItems()).find((item) => item.name === 'Key Shop');
+    check('it is in the vault as a login', kept?.login.fido2Credentials?.[0]?.rpId === 'keyshop.test');
+    check(
+      'and the private key reached neither the page nor the server',
+      !JSON.stringify(made).includes(kept.login.fido2Credentials[0].keyValue) &&
+        !server.state.requests.some((r) => r.raw.includes(kept.login.fido2Credentials[0].keyValue))
+    );
+
+    // Using it.
+    await page.eval(`signIn('${b64u('login-1')}', 'keyshop.test')`);
+    ask = await askWindow();
+    await until(() => ask.hasText('lee@example.com'), { what: 'the passkey' });
+    await shot(ask, 'passkey-sign-in');
+    await ask.clickText('button', 'Sign in').catch((err) => {
+      if (!/closed|detached/i.test(err.message)) throw err;
+    });
+    check(
+      'signing in passes the checks of the site',
+      signedBy(key, await outcome(page), b64u('login-1'), 'keyshop.test', origin)
+    );
+
+    // Saying no.
+    await page.eval(`signIn('${b64u('login-2')}', 'keyshop.test')`);
+    ask = await askWindow();
+    await until(() => ask.hasText('lee@example.com'), { what: 'the passkey' });
+    await cdp.send('Target.closeTarget', { targetId: ask.targetId });
+    check('closing the window refuses', (await outcome(page)).error === 'NotAllowedError');
+
+    // From the sign-in field.
+    await page.eval(`signIn('${b64u('login-3')}', 'keyshop.test', { mediation: 'conditional' })`);
+    await sleep(500);
+    await page.click('#user');
+    const menu = await until(async () => (await page.ui()).menu, { what: 'the field menu' });
+    const row = menu.items.find((item) => item.text.includes('Passkey'));
+    check('the sign-in field offers the passkey', Boolean(row), menu.text);
+    await page.clickNode(row.nodeId);
+    check(
+      'and picking it signs in',
+      signedBy(key, await outcome(page), b64u('login-3'), 'keyshop.test', origin)
+    );
+
+    // Another site cannot ask for it.
+    const evil = await Page.open(cdp, 'https://keyshop.test.evil.test/passkey');
+    await evil.eval(`signIn('${b64u('x')}', 'keyshop.test')`);
+    check('another site asking for it gets an error, not a window', Boolean((await outcome(evil)).error));
+    await evil.close();
+
+    // Brought over, into a login an older version imported without its passkey.
+    const pair = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+    const exported = {
+      id: randomUUID(),
+      type: 1,
+      name: 'Moved',
+      login: {
+        username: 'mo@example.com',
+        password: 'moved-password',
+        uris: [{ uri: 'https://moved.test', match: null }],
+      },
+    };
+    const importFile = async (item) => {
+      const file = join(userDataDir, `bw-${randomUUID()}.json`);
+      writeFileSync(file, JSON.stringify({ encrypted: false, folders: [], items: [item] }));
+      const options = await Page.open(cdp, `chrome-extension://${EXTENSION_ID}/options/index.html#import`);
+      await until(() => options.hasText('Import into the vault'), { what: 'the options page' });
+      await options.setFile('#import input[type=file]', file);
+      await until(() => options.hasText('Import 1 item into vault'), { what: 'the preview' });
+      const note = await options.hasText('has a passkey, which will work from MarkSyncr');
+      await options.clickText('button', 'Import 1 item into vault');
+      await until(() => options.hasText('Imported '), { what: 'the import' });
+      const text = await options.eval('document.querySelector("[role=status]").innerText');
+      await options.close();
+      return { note, text };
+    };
+    await importFile(exported);
+    const second = await importFile({
+      ...exported,
+      login: {
+        ...exported.login,
+        fido2Credentials: [
+          {
+            credentialId: randomUUID(),
+            keyType: 'public-key',
+            keyAlgorithm: 'ECDSA',
+            keyCurve: 'P-256',
+            keyValue: pair.privateKey.export({ type: 'pkcs8', format: 'der' }).toString('base64url'),
+            rpId: 'moved.test',
+            userHandle: 'dXNlci05',
+            userName: 'mo@example.com',
+            counter: '0',
+            rpName: 'Moved',
+            userDisplayName: 'Mo',
+            discoverable: 'true',
+            creationDate: '2026-01-01T00:00:00.000Z',
+          },
+        ],
+      },
+    });
+    check('the import says the passkey will work', second.note);
+    check('and adds it to the login already there', second.text.includes('added passkeys or folders to 1'), second.text);
+    check('without a second copy', (await vaultItems()).filter((item) => item.name === 'Moved').length === 1);
+
+    await page.goto('https://moved.test/passkey');
+    // Locked, and after a restart of the worker: the window unlocks first.
+    await tell({ type: 'VAULT_LOCK' });
+    await page.eval(`signIn('${b64u('login-9')}', 'moved.test')`);
+    ask = await askWindow();
+    await until(() => ask.hasText('Unlock your vault'), { what: 'the unlock form' });
+    await ask.fill('#vault-password', MASTER);
+    await ask.press('Enter');
+    await until(() => ask.hasText('mo@example.com'), { what: 'the passkey' });
+    await ask.clickText('button', 'Sign in').catch((err) => {
+      if (!/closed|detached/i.test(err.message)) throw err;
+    });
+    check(
+      'the passkey from Bitwarden signs in',
+      signedBy(pair.publicKey, await outcome(page), b64u('login-9'), 'moved.test', 'https://moved.test')
+    );
+    await page.close();
+  });
+
+  await scenario('Addresses, new passwords, and items that ask again', async () => {
+    await tell({
+      type: 'VAULT_SAVE_ITEM',
+      payload: {
+        type: 'identity',
+        fields: {
+          name: 'Home',
+          identity: { firstName: 'Lee', lastName: 'Park', address1: '1 Main St', city: 'Gdynia' },
+        },
+      },
+    });
+    const page = await Page.open(cdp, 'https://delivery.example.test/address');
+    await page.click('#fn');
+    const menu = await until(async () => (await page.ui()).menu, { what: 'the identities' });
+    await page.clickNode(menu.items[0].nodeId);
+    await until(async () => (await page.eval('document.querySelector("#ct").value')) === 'Gdynia', {
+      what: 'the address',
+    });
+    check('an address form is filled', (await page.eval('document.querySelector("#ln").value')) === 'Park');
+
+    await page.goto('https://fresh.example.test/change');
+    await page.click('#new1');
+    const offer = await until(async () => (await page.ui()).menu, { what: 'the new password' });
+    await page.clickNode(offer.items[0].nodeId);
+    const typed = await until(() => page.eval('document.querySelector("#new1").value'), {
+      what: 'the new password',
+    });
+    check(
+      'a strong password goes in both boxes and not the current one',
+      typed.length === 20 &&
+        (await page.eval('document.querySelector("#new2").value')) === typed &&
+        (await page.eval('document.querySelector("#cur").value')) === ''
+    );
+
+    await tell({
+      type: 'VAULT_SAVE_ITEM',
+      payload: {
+        type: 'login',
+        fields: {
+          name: 'Careful',
+          reprompt: 1,
+          login: {
+            username: 'care@example.com',
+            password: 'careful-password',
+            uris: [{ uri: 'https://careful.example.test', match: 'domain' }],
+          },
+        },
+      },
+    });
+    await page.goto('https://careful.example.test/login');
+    await page.click('#user');
+    const careful = await until(async () => (await page.ui()).menu, { what: 'the login' });
+    await page.clickNode(careful.items[0].nodeId);
+    await until(async () => (await page.ui()).menu?.text.includes('vault password first'), {
+      what: 'the refusal',
+    });
+    check('is not filled from the page', (await page.eval('document.querySelector("#pass").value')) === '');
+    await page.close();
   });
 
   await scenario('Turning the asking off turns it off', async () => {

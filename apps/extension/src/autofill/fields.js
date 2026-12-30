@@ -156,6 +156,80 @@ export function classifyField(el) {
   return null;
 }
 
+/**
+ * The parts of a name-and-address form: the autocomplete tokens that name
+ * each, and what sites without them tend to call it. In order: "address line
+ * 2" has to be tried before "address", and "company name" before "name".
+ */
+const IDENTITY_PARTS = [
+  ['firstName', ['given-name'], /first.?name|given.?name|\bfname\b|forename/i],
+  ['middleName', ['additional-name'], /middle.?(name|initial)|\bmname\b/i],
+  ['lastName', ['family-name'], /last.?name|family.?name|surname|\blname\b/i],
+  ['company', ['organization'], /company|organi[sz]ation|business.?name/i],
+  ['email', ['email'], /e-?mail/i],
+  ['phone', ['tel', 'tel-national'], /\bphone|telephone|mobile|\btel\b/i],
+  ['address2', ['address-line2'], /address.?(line.?)?2|apartment|\bapt\b|\bsuite\b|\bunit\b/i],
+  ['address3', ['address-line3'], /address.?(line.?)?3/i],
+  ['address1', ['address-line1', 'street-address'], /address.?(line.?)?1|street|^address$|\baddress\b(?!.*(e-?mail|\bip\b))/i],
+  ['city', ['address-level2'], /\bcity\b|\btown\b|locality/i],
+  ['state', ['address-level1'], /\bstate\b|province|region|county/i],
+  ['postalCode', ['postal-code'], /\bzip\b|zip.?code|post(al)?.?code/i],
+  ['country', ['country', 'country-name'], /country/i],
+  ['name', ['name'], /full.?name|your.?name|^name$/i],
+];
+
+/** Which part of a name and address a field asks for, or null. */
+export function classifyIdentity(el) {
+  if (!el || (el.tagName !== 'SELECT' && !isTextLike(el))) return null;
+  if ((el.getAttribute('type') || '').toLowerCase() === 'password') return null;
+  const tokens = autocompleteTokens(el);
+  for (const [part, names] of IDENTITY_PARTS) {
+    if (tokens.some((token) => names.includes(token))) return part;
+  }
+  if (CARD_KINDS.includes(classifyField(el))) return null;
+  const hints = [el.name, el.id, el.getAttribute('placeholder'), labelText(el)]
+    .filter(Boolean)
+    .map((hint) => hint.trim().replace(/([a-z])([A-Z])/g, '$1 $2').replace(/_/g, ' '));
+  for (const [part, , pattern] of IDENTITY_PARTS) {
+    if (hints.some((hint) => pattern.test(hint))) return part;
+  }
+  return null;
+}
+
+/**
+ * The name-and-address fields around a focused element, or null. One such
+ * field alone is not a form to fill an identity into: a newsletter box asks
+ * for an email, a search page for a city.
+ * @param {Element|null} focused
+ * @param {{ isVisible?: (el: Element) => boolean, root?: Document }} [opts]
+ * @returns {Object<string, Element>|null}
+ */
+export function findIdentityFields(focused, opts = {}) {
+  const visible = opts.isVisible || isVisible;
+  if (focused && !classifyIdentity(focused)) return null;
+  const scope = focused ? scopeOf(focused) : opts.root;
+  const found = {};
+  for (const el of fieldsIn(scope, visible)) {
+    const part = classifyIdentity(el);
+    if (part && !found[part]) found[part] = el;
+  }
+  return Object.keys(found).length >= 3 ? found : null;
+}
+
+/**
+ * The fields a new password goes in, or null when this is not a form that
+ * makes one: the ones marked new, which leaves out "current password".
+ * @param {Element} focused
+ */
+export function findNewPasswordFields(focused, opts = {}) {
+  const visible = opts.isVisible || isVisible;
+  if (!autocompleteTokens(focused).includes('new-password')) return null;
+  const fields = fieldsIn(scopeOf(focused), visible).filter((el) =>
+    autocompleteTokens(el).includes('new-password')
+  );
+  return fields.length ? fields : null;
+}
+
 export const CARD_KINDS = ['ccName', 'ccNumber', 'ccExp', 'ccExpMonth', 'ccExpYear', 'ccCsc', 'ccType'];
 
 /** The form-ish container a field belongs to. */
@@ -377,6 +451,35 @@ export function fillCard(fields, card) {
   if (fields.ccType && card.brand) {
     if (fields.ccType.tagName === 'SELECT') put(fields.ccType, selectOption(fields.ccType, [card.brand]));
     else put(fields.ccType, card.brand);
+  }
+  return filled;
+}
+
+/**
+ * Fill a name-and-address form. A field that already holds something is left
+ * alone: it is usually the country a site guessed, or what the person typed.
+ * @param {Object<string, Element>} fields from {@link findIdentityFields}
+ * @param {Object} identity the vault item's identity group
+ * @returns {number} how many fields were filled
+ */
+export function fillIdentity(fields, identity) {
+  const values = {
+    ...identity,
+    name: [identity.firstName, identity.middleName, identity.lastName].filter(Boolean).join(' '),
+  };
+  let filled = 0;
+  for (const [part, el] of Object.entries(fields)) {
+    const value = String(values[part] || '').trim();
+    if (!value) continue;
+    if (el.tagName === 'SELECT') {
+      const option = selectOption(el, [value]);
+      if (option === null) continue;
+      setFieldValue(el, option);
+    } else {
+      if (el.value !== '') continue;
+      setFieldValue(el, value);
+    }
+    filled += 1;
   }
   return filled;
 }

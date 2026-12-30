@@ -120,3 +120,14 @@ against the OpenCreds reference implementation (`@logicsrc/opencreds`) when that
 package is present, in both directions, and asserts the item records come back
 byte-identical. It skips itself when the reference implementation is not
 installed, so it never turns CI red on a machine that simply does not have it.
+
+## What this vault adds to an item
+
+Both are ordinary fields inside the item, so they travel in a database and a
+reader that does not know them carries them along:
+
+- `login.fido2Credentials`: passkeys, field for field as Bitwarden exports them
+  (`credentialId`, `keyValue` as base64url PKCS#8, `rpId`, `userHandle`,
+  `counter` and the rest). See `packages/vault/src/passkey.js`.
+- `folder`: the name of the folder the item is in. The vault stores items only,
+  so there is no folder row for `folderId` to point at.

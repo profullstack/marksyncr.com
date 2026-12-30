@@ -1,0 +1,5 @@
+/* The popup's stylesheet fixes its width; this is a window of its own. */
+html,
+body {
+  width: 100%;
+}

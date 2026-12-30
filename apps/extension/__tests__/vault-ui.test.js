@@ -7,7 +7,7 @@ import { describe, it, expect, vi } from 'vitest';
 
 vi.mock('webextension-polyfill', () => ({ default: {} }));
 
-import { filterItems } from '../src/popup/components/VaultPanel.jsx';
+import { filterItems, foldersIn, pageOf, rowOf } from '../src/lib/vault-list.js';
 import { assessPassword } from '../src/popup/components/vault/VaultUnlock.jsx';
 
 const items = [
@@ -116,20 +116,47 @@ describe('assessPassword', () => {
   });
 });
 
-describe('the logins for the page in the active tab', async () => {
-  const { splitMatches } = await import('../src/popup/components/VaultPanel.jsx');
+describe('a page of the list', () => {
+  const secret = {
+    id: '4',
+    type: 'login',
+    name: 'Bank',
+    favorite: true,
+    folder: 'Money',
+    reprompt: 1,
+    login: {
+      username: 'ann',
+      password: 'hunter2',
+      totp: 'SEED',
+      fido2Credentials: [{ keyValue: 'PRIVATE' }],
+    },
+  };
+  const all = [...items, secret];
 
-  it('lead the list, in match order, and are not repeated below', () => {
-    const { matches, rest } = splitMatches(items, ['3', '1']);
-    expect(matches.map((i) => i.id)).toEqual(['3', '1']);
-    expect(rest.map((i) => i.id)).toEqual(['2']);
+  it('holds no secret', () => {
+    const { rows } = pageOf([
+      secret,
+      { id: '5', type: 'card', name: 'Visa', card: { number: '4111111111111111', code: '999' } },
+    ]);
+    const text = JSON.stringify(rows);
+    for (const hidden of ['hunter2', 'SEED', 'PRIVATE', '41111111', '999']) {
+      expect(text).not.toContain(hidden);
+    }
+    expect(rows[0]).toMatchObject({ passkey: true, reprompt: true, canCopyPassword: true });
+    expect(rows[1].subtitle).toBe('•••• 1111');
   });
 
-  it('leave the list alone when nothing matches or an id is unknown', () => {
-    expect(splitMatches(items, [])).toEqual({ matches: [], rest: items });
-    expect(splitMatches(items, undefined).rest).toHaveLength(3);
-    expect(splitMatches(items, ['gone']).matches).toEqual([]);
-    expect(splitMatches(items, ['gone']).rest).toHaveLength(3);
+  it('filters by type, folder and favourites, and says how many there are', () => {
+    expect(pageOf(all, { type: 'login' }).total).toBe(2);
+    expect(pageOf(all, { folder: 'Money' }).rows.map((r) => r.id)).toEqual(['4']);
+    expect(pageOf(all, { favorites: true }).rows.map((r) => r.id)).toEqual(['4']);
+    expect(pageOf(all, { limit: 1 })).toMatchObject({ total: 4, rows: [{ id: '1' }] });
+    expect(pageOf(all, { limit: 1, offset: 1 }).rows[0].id).toBe('2');
+  });
+
+  it('knows the folders in use', () => {
+    expect(foldersIn(all)).toEqual([{ name: 'Money', count: 1 }]);
+    expect(rowOf(items[0]).folder).toBe('');
   });
 });
 
@@ -223,7 +250,7 @@ describe('describing an import before it is made', async () => {
     });
   });
 
-  it('says what cannot come across', () => {
+  it('says what comes across and what cannot', () => {
     const parsed = {
       items: [{ type: 'login' }],
       skipped: [{ row: 3, reason: 'Unknown Bitwarden item type 9' }],
@@ -238,15 +265,15 @@ describe('describing an import before it is made', async () => {
     };
     const described = describeImport(parsed);
     expect(described.notes[0]).toBe(
-      '4 items were in 2 folders. Folders are not brought over; the items are.'
+      '4 items keep their folders (2 folders).'
     );
-    expect(described.notes[1]).toMatch(/^1 login has a passkey\./);
+    expect(described.notes[1]).toMatch(/^1 login has a passkey, which will work/);
     expect(described.notes[2]).toMatch(/^2 items have file attachments/);
     expect(described.notes[3]).toBe('3 custom fields are kept.');
     expect(described.notes[4]).toBe('1 authenticator key is kept.');
     const marked = describeImport({ items: [{ type: 'login' }], summary: { reprompt: 2 } });
     expect(marked.notes[0]).toMatch(/^2 items were set to ask for your master password again/);
-    expect(marked.notes[0]).toMatch(/does not do that yet/);
+    expect(marked.notes[0]).toMatch(/ask for your vault password here/);
     expect(described.skipped).toHaveLength(1);
   });
 
