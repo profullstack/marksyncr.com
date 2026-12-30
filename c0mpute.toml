@@ -1,0 +1,54 @@
+# Checks and store submissions on c0mpute (`c0mpute ci`), for when GitHub
+# Actions will not start a job.
+#
+#   c0mpute ci run --job check --ref HEAD            # lint, tests, build, audit, of a pushed commit
+#   c0mpute ci run --job check --ref HEAD --github-status
+#   c0mpute ci run --job publish -e RELEASE_TAG=v1.2.3 -e CHROME_CLIENT_ID=... (see scripts/publish-stores.sh)
+#
+# Jobs run on the builders this machine trusts (`c0mpute containers show`).
+# A job cannot read the environment of the machine that starts it: credentials
+# reach `publish` only through `-e`, and only a builder you own should get them.
+
+[ci]
+image = "node:22"
+timeout_secs = 2400
+
+# What scripts/ci-local.sh checks, minus the parts that need a browser.
+#
+# `checkout = false`: the job fetches the commit from GitHub instead of having
+# the tree sent to it, because a builder on a slow link cannot pull the tree
+# from the machine that starts the job. So the commit has to be pushed first.
+# Which commit: CHECK_REF if passed (`-e CHECK_REF=<sha, branch or tag>`), else
+# the commit `ci run --ref` or `ci watch` names, else master. Uncommitted
+# changes are never part of it.
+[ci.jobs.check]
+checkout = false
+run = """
+set -eu
+ref="${CHECK_REF:-${C0MPUTE_SHA:-master}}"
+git init -q /src && cd /src
+git remote add origin https://github.com/profullstack/marksyncr.com
+git fetch -q --depth 1 origin "$ref"
+git checkout -q FETCH_HEAD
+echo "checking $(git rev-parse HEAD)"
+npm install -g --silent "bun@$(node -p 'require("./package.json").packageManager.split("@")[1]')"
+bun install --frozen-lockfile
+bun run lint
+(cd packages/vault && bunx vitest run)
+(cd apps/extension && bunx vitest run)
+(cd apps/extension && node scripts/build.js all)
+bun audit --audit-level=critical
+"""
+
+# Submit a released version to the Chrome Web Store, Firefox Add-ons and Edge
+# Add-ons. Does nothing unless RELEASE_TAG is passed, so a plain `ci run` can
+# include it.
+#
+# `checkout = false`: the job takes nothing from the tree it is started from.
+# It reads the script from GitHub (PUBLISH_SCRIPT_REF, default master), and the
+# script takes the packages from the GitHub release and the sources from the
+# tag. So what gets published does not depend on the state of anybody's
+# checkout, and a builder on a slow link has no source tree to pull first.
+[ci.jobs.publish]
+checkout = false
+run = "apt-get update -qq && apt-get install -y -qq zip unzip > /dev/null && curl -fsSL \"https://raw.githubusercontent.com/profullstack/marksyncr.com/${PUBLISH_SCRIPT_REF:-master}/scripts/publish-stores.sh\" -o /tmp/publish-stores.sh && bash /tmp/publish-stores.sh"
