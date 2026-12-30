@@ -267,9 +267,19 @@ publish_firefox() {
     --api-secret "$FIREFOX_JWT_SECRET" \
     --channel listed \
     --upload-source-code "$WORK/marksyncr-source.zip" \
-    --approval-timeout 0; then
+    --approval-timeout 0 > "$WORK/web-ext.log" 2>&1; then
+    cat "$WORK/web-ext.log"
     note "Firefox: v$VERSION submitted to addons.mozilla.org with its source archive (review queue)"
     return 0
+  fi
+  cat "$WORK/web-ext.log"
+  # Mozilla revises its developer agreement from time to time, and until the
+  # account owner accepts the new text every upload is refused with a 403.
+  # Reads still work, so the credentials look fine right up to the upload.
+  if grep -q "Distribution Agreement" "$WORK/web-ext.log"; then
+    note "Firefox: FAILED, Mozilla wants the account owner to accept its Add-on Distribution Agreement before it takes v$VERSION"
+    note "  Fix: sign in at https://addons.mozilla.org/en-US/developers/addon/api/key/ and accept it, then run this again with STORES=firefox."
+    return 1
   fi
   note "Firefox: FAILED, web-ext sign did not submit v$VERSION (its output is above)"
   return 1
