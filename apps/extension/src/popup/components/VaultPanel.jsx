@@ -39,7 +39,9 @@ const NEW_ITEM_TYPES = ['login', 'card', 'identity', 'key', 'account'];
 
 /** Search across the fields a person would actually search by. */
 export function filterItems(items, query) {
-  const q = String(query || '').trim().toLowerCase();
+  const q = String(query || '')
+    .trim()
+    .toLowerCase();
   if (!q) return items;
 
   return items.filter((item) => {
@@ -134,7 +136,9 @@ function ItemRow({ item, trash, onOpen, onCopy, onFill, onTrash, onRestore, onDe
           <span className="truncate text-sm font-medium text-slate-800">
             {item.name || 'Untitled'}
           </span>
-          <span className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium ${meta.badge}`}>
+          <span
+            className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium ${meta.badge}`}
+          >
             {meta.label}
           </span>
         </div>
@@ -211,10 +215,17 @@ function ItemRow({ item, trash, onOpen, onCopy, onFill, onTrash, onRestore, onDe
   );
 }
 
+/** Rows drawn at once. Thousands of them freeze the popup; search covers all. */
+const ROWS_AT_ONCE = 200;
+
 export function VaultPanel() {
   const [status, setStatus] = useState(null);
   const [items, setItems] = useState([]);
   const [failed, setFailed] = useState([]);
+  /** 'loading' until the first answer: an unloaded vault is not an empty one. */
+  const [listState, setListState] = useState('loading');
+  const [listError, setListError] = useState('');
+  const [limit, setLimit] = useState(ROWS_AT_ONCE);
   const [query, setQuery] = useState('');
   const [showTrash, setShowTrash] = useState(false);
   const [editing, setEditing] = useState(null); // { item } | { type }
@@ -236,12 +247,17 @@ export function VaultPanel() {
   }, []);
 
   const loadItems = useCallback(async (trash) => {
+    setListState((s) => (s === 'ready' ? s : 'loading'));
     const res = await sendMessage({ type: 'VAULT_LIST', payload: { trash } });
     if (res?.success) {
       setItems(res.items || []);
       setFailed(res.failed || []);
+      setListState('ready');
     } else if (res?.locked) {
       setStatus((s) => (s ? { ...s, unlocked: false } : s));
+    } else {
+      setListError(res?.error || 'Could not load your vault.');
+      setListState('error');
     }
   }, []);
 
@@ -260,7 +276,9 @@ export function VaultPanel() {
       }
       const prefs = await sendMessage({ type: 'AUTOFILL_GET_PREFS' });
       if (prefs?.success) {
-        setAutofill(Object.fromEntries(AUTOFILL_SWITCHES.map(({ key }) => [key, prefs[key] !== false])));
+        setAutofill(
+          Object.fromEntries(AUTOFILL_SWITCHES.map(({ key }) => [key, prefs[key] !== false]))
+        );
       }
       setLoading(false);
     })();
@@ -272,6 +290,7 @@ export function VaultPanel() {
   };
 
   const onUnlocked = async () => {
+    setListState('loading');
     await refreshStatus();
     await loadItems(showTrash);
     await loadSite();
@@ -488,7 +507,27 @@ export function VaultPanel() {
       )}
 
       <div className="space-y-1.5">
-        {visible.length === 0 ? (
+        {listState === 'loading' ? (
+          <p className="px-3 py-6 text-center text-xs text-slate-500">Loading your vault…</p>
+        ) : listState === 'error' ? (
+          <div
+            role="alert"
+            className="rounded-lg bg-amber-50 px-3 py-6 text-center text-xs text-amber-800"
+          >
+            <p>{listError}</p>
+            <p className="mt-1">Your saved items are safe. They could not be shown just now.</p>
+            <button
+              type="button"
+              onClick={() => {
+                setListState('loading');
+                loadItems(showTrash);
+              }}
+              className="mt-3 rounded-lg bg-primary-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-primary-700"
+            >
+              Try again
+            </button>
+          </div>
+        ) : visible.length === 0 ? (
           <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-6 text-center text-xs text-slate-500">
             <p>
               {query
@@ -508,7 +547,20 @@ export function VaultPanel() {
             )}
           </div>
         ) : (
-          rest.map((item) => <ItemRow key={item.id} item={item} {...rowProps} />)
+          <>
+            {rest.slice(0, limit).map((item) => (
+              <ItemRow key={item.id} item={item} {...rowProps} />
+            ))}
+            {rest.length > limit && (
+              <button
+                type="button"
+                onClick={() => setLimit((n) => n + ROWS_AT_ONCE)}
+                className="w-full rounded-lg border border-slate-300 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                Show more ({(rest.length - limit).toLocaleString()} left)
+              </button>
+            )}
+          </>
         )}
       </div>
 
@@ -519,6 +571,9 @@ export function VaultPanel() {
             const next = !showTrash;
             setShowTrash(next);
             setQuery('');
+            setItems([]);
+            setLimit(ROWS_AT_ONCE);
+            setListState('loading');
             await loadItems(next);
           }}
           className="text-xs font-medium text-slate-600 hover:text-slate-900"
@@ -548,7 +603,10 @@ export function VaultPanel() {
       </div>
 
       {toast && (
-        <p className="rounded-lg bg-slate-800 px-3 py-2 text-center text-xs text-white" role="status">
+        <p
+          className="rounded-lg bg-slate-800 px-3 py-2 text-center text-xs text-white"
+          role="status"
+        >
           {toast}
         </p>
       )}

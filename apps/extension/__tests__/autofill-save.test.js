@@ -1111,3 +1111,65 @@ describe('a card, across pages and partial submits', () => {
     expect((await pending(frame(TOP))).prompt).toBeNull();
   });
 });
+
+describe('a vault that is open but has not loaded', () => {
+  const later = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const slow = (ms, result) =>
+    vault.getUnlockedItems.mockImplementation(async () => {
+      await later(ms);
+      return result();
+    });
+  const loaded = () => ({ success: true, items: state.items });
+  let before;
+  let wait;
+
+  beforeEach(() => {
+    before = vault.getUnlockedItems.getMockImplementation();
+    wait = save.timing.askWithoutVaultMs;
+    save.timing.askWithoutVaultMs = 10;
+  });
+  afterEach(() => {
+    vault.getUnlockedItems.mockImplementation(before);
+    save.timing.askWithoutVaultMs = wait;
+  });
+
+  it('still asks to save, and saves', async () => {
+    slow(60, loaded);
+    const res = await submit({ username: 'new@example.com', password: 'pw-1', kind: 'signup' });
+    expect(res.prompted).toBe(true);
+    const { prompt } = await pending();
+    expect(prompt).toMatchObject({ mode: 'save', locked: false });
+    expect((await answer({ id: prompt.id, action: 'save' })).success).toBe(true);
+    expect(state.saved.at(-1).login).toMatchObject({
+      username: 'new@example.com',
+      password: 'pw-1',
+    });
+  });
+
+  it('asks when the vault could not be loaded at all', async () => {
+    slow(0, () => ({ success: false, error: 'offline' }));
+    const res = await submit({ username: 'new@example.com', password: 'pw-1', kind: 'signup' });
+    expect(res.prompted).toBe(true);
+    const { prompt } = await pending();
+    // Pressing Save says why it did not work, and the question stays.
+    expect(await answer({ id: prompt.id, action: 'save' })).toMatchObject({ error: 'offline' });
+    expect((await pending()).prompt.id).toBe(prompt.id);
+  });
+
+  it('takes the question back when the login turns out to be saved already', async () => {
+    state.items = [login('a', 'https://example.com', 'ann', 'pw')];
+    slow(60, loaded);
+    await submit({ username: 'ann', password: 'pw', kind: 'login' });
+    expect((await pending()).prompt).toBeTruthy();
+    await later(120);
+    expect((await pending()).prompt).toBeNull();
+  });
+
+  it('turns the question into an update when the password changed', async () => {
+    state.items = [login('a', 'https://example.com', 'ann', 'old')];
+    slow(60, loaded);
+    await submit({ username: 'ann', password: 'new', kind: 'login' });
+    await later(120);
+    expect((await pending()).prompt).toMatchObject({ mode: 'update' });
+  });
+});

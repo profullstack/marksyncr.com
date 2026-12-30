@@ -219,14 +219,33 @@ describe('where the key lives', () => {
 });
 
 describe('auto-lock', () => {
-  it('arms an alarm when the vault is unlocked', async () => {
+  it('stays unlocked until the browser closes unless told otherwise', async () => {
     const mod = await loadModule();
+    await mod.setupVault(PASSWORD);
+    expect(alarmRef.alarms['marksyncr-vault-autolock']).toBeUndefined();
+    expect((await mod.getVaultStatus()).lockMinutes).toBe(0);
+  }, 30_000);
+
+  it('ignores an alarm left behind by a version that locked after 15 minutes', async () => {
+    const mod = await loadModule();
+    await mod.setupVault(PASSWORD);
+    await mod.onVaultLockAlarm();
+    expect((await mod.getVaultStatus()).unlocked).toBe(true);
+    await mod.setVaultPrefs({ lockMinutes: 5 });
+    await mod.onVaultLockAlarm();
+    expect((await mod.getVaultStatus()).unlocked).toBe(false);
+  }, 30_000);
+
+  it('arms an alarm when a timeout was chosen', async () => {
+    const mod = await loadModule();
+    await mod.setVaultPrefs({ lockMinutes: 15 });
     await mod.setupVault(PASSWORD);
     expect(alarmRef.alarms['marksyncr-vault-autolock']).toBeDefined();
   }, 30_000);
 
   it('uses an alarm and not a timer, so it survives the worker dying', async () => {
     const mod = await loadModule();
+    await mod.setVaultPrefs({ lockMinutes: 15 });
     await mod.setupVault(PASSWORD);
     expect(mockBrowser.alarms.create).toHaveBeenCalledWith(
       'marksyncr-vault-autolock',
@@ -256,6 +275,28 @@ describe('auto-lock', () => {
 });
 
 describe('items', () => {
+  it('reports a failed load instead of an empty vault', async () => {
+    const mod = await loadModule();
+    await mod.setupVault(PASSWORD);
+    const { fetchVaultItems } = await import('../src/lib/vault-api.js');
+    fetchVaultItems.mockRejectedValueOnce(new Error('MarkSyncr could not load your vault (502).'));
+    const res = await mod.getUnlockedItems();
+    expect(res).toMatchObject({ success: false });
+    expect(res.items).toBeUndefined();
+    expect(res.error).toMatch(/502/);
+    // And the failure is not remembered.
+    expect((await mod.getUnlockedItems()).success).toBe(true);
+  }, 30_000);
+
+  it('loads once for everyone who asks at the same time', async () => {
+    const mod = await loadModule();
+    await mod.setupVault(PASSWORD);
+    const { fetchVaultItems } = await import('../src/lib/vault-api.js');
+    fetchVaultItems.mockClear();
+    await Promise.all([mod.getUnlockedItems(), mod.getUnlockedItems(), mod.getUnlockedItems()]);
+    expect(fetchVaultItems).toHaveBeenCalledTimes(1);
+  }, 30_000);
+
   it('refuses to list while locked', async () => {
     const mod = await loadModule();
     await mod.setupVault(PASSWORD);
@@ -479,7 +520,11 @@ describe('buildItem', () => {
   it('does not add history when the password is unchanged', async () => {
     const mod = await loadModule();
     const original = mod.buildItem('login', { name: 'x', login: { password: 'same' } });
-    const edited = mod.buildItem('login', { name: 'renamed', login: { password: 'same' } }, original);
+    const edited = mod.buildItem(
+      'login',
+      { name: 'renamed', login: { password: 'same' } },
+      original
+    );
 
     expect(edited.history).toHaveLength(0);
     expect(edited.name).toBe('renamed');
@@ -493,7 +538,12 @@ describe('buildItem', () => {
     const mod = await loadModule();
     const original = mod.buildItem('login', {
       name: 'Site',
-      login: { username: 'old-user', password: 'old-one', totp: '', uris: [{ uri: 'https://old.example', match: 'domain' }] },
+      login: {
+        username: 'old-user',
+        password: 'old-one',
+        totp: '',
+        uris: [{ uri: 'https://old.example', match: 'domain' }],
+      },
     });
     const edited = mod.buildItem(
       'login',
@@ -517,7 +567,11 @@ describe('buildItem', () => {
     expect(edited.history.map((h) => h.password)).toEqual(['old-one']);
 
     // The same holds when the password did not change.
-    const renamed = mod.buildItem('login', { login: { username: 'third', password: 'new-one' } }, edited);
+    const renamed = mod.buildItem(
+      'login',
+      { login: { username: 'third', password: 'new-one' } },
+      edited
+    );
     expect(renamed.login.username).toBe('third');
     expect(renamed.login.uris).toEqual([{ uri: 'https://new.example', match: 'exact' }]);
     expect(renamed.history.map((h) => h.password)).toEqual(['old-one']);
@@ -529,10 +583,21 @@ describe('buildItem', () => {
       ...mod.buildItem('login', { name: 'Bank', login: { password: 'pw' } }),
       fields: [{ name: 'PIN', value: '1234', type: 'hidden', hidden: true }],
     };
-    const untouched = mod.buildItem('login', { name: 'Bank 2', login: { password: 'pw' } }, original);
+    const untouched = mod.buildItem(
+      'login',
+      { name: 'Bank 2', login: { password: 'pw' } },
+      original
+    );
     expect(untouched.fields).toEqual(original.fields);
 
-    const changed = mod.buildItem('login', { fields: [{ name: 'PIN', value: '9999', type: 'hidden', hidden: true }], login: { password: 'pw' } }, original);
+    const changed = mod.buildItem(
+      'login',
+      {
+        fields: [{ name: 'PIN', value: '9999', type: 'hidden', hidden: true }],
+        login: { password: 'pw' },
+      },
+      original
+    );
     expect(changed.fields[0].value).toBe('9999');
   });
 });
@@ -580,7 +645,10 @@ describe('recovery', () => {
     await mod.setupVault(PASSWORD);
     await mod.lockVault();
 
-    const res = await mod.recoverVault('AAAAA-BBBBB-CCCCC-DDDDD-EEEEE-FFFFF-11111-22222', 'new-password-here');
+    const res = await mod.recoverVault(
+      'AAAAA-BBBBB-CCCCC-DDDDD-EEEEE-FFFFF-11111-22222',
+      'new-password-here'
+    );
     expect(res.success).toBe(false);
   }, 30_000);
 });

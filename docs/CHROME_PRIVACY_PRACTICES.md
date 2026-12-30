@@ -49,7 +49,7 @@ the code does.
 | --- | --- |
 | `bookmarks` | Read and write the user's bookmarks. This is the extension's core function: bookmarks are read to upload them to the chosen backend, and written to apply changes synced from another device. |
 | `storage` | Store the user's sync settings, the selected storage provider, and locally cached sync state. Vault entries are stored only as ciphertext. |
-| `alarms` | Schedule the periodic background sync and the vault auto-lock timer. Alarms are used rather than timers so both survive the service worker being shut down. |
+| `alarms` | Schedule the periodic background sync and the optional vault auto-lock timer (off by default: the vault locks when the browser closes). Alarms are used rather than timers so both survive the service worker being shut down. |
 | `notifications` | Tell the user the outcome of a background sync they cannot see — a completed sync, a sync conflict, or a failed upload — and notify when a site is blocked. |
 | `identity` | Run the OAuth sign-in flow for the storage backends (GitHub, Dropbox, Google Drive) via `chrome.identity.launchWebAuthFlow`, so credentials are never typed into the extension. |
 | `declarativeNetRequest` | Apply the bundled static rulesets that block advertising and tracking requests, and block known phishing and malware domains. Declarative rules are used so no browsing data is exposed to the extension. |

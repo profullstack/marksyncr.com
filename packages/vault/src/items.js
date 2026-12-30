@@ -295,12 +295,16 @@ export async function decryptItem(userKey, row) {
 export async function decryptItems(userKey, rows) {
   const items = [];
   const failed = [];
-  for (const row of rows) {
-    try {
-      items.push(await decryptItem(userKey, row));
-    } catch (err) {
-      failed.push({ id: row.id, error: err.message });
-    }
+  // In groups rather than one at a time: thousands of rows, each waiting for
+  // the one before, is seconds spent waiting on nothing.
+  const GROUP = 200;
+  for (let start = 0; start < rows.length; start += GROUP) {
+    const group = rows.slice(start, start + GROUP);
+    const results = await Promise.allSettled(group.map((row) => decryptItem(userKey, row)));
+    results.forEach((result, i) => {
+      if (result.status === 'fulfilled') items.push(result.value);
+      else failed.push({ id: group[i].id, error: result.reason?.message });
+    });
   }
   return { items, failed };
 }
