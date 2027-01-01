@@ -748,7 +748,7 @@ export function VaultImport() {
         >
           <p className="font-medium">
             Imported {done.imported}
-            {done.updated ? `, added passkeys or folders to ${done.updated} you already had` : ''}
+            {done.updated ? `, added missing notes, passkeys or other details to ${done.updated} you already had` : ''}
             {done.already ? `, ${done.already} already in the vault` : ''}
             {done.failed ? `, ${done.failed} failed` : ''}.
           </p>

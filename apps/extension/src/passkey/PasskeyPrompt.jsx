@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { VaultUnlock } from '../popup/components/vault/VaultUnlock.jsx';
-import { sendMessage } from '../lib/send.js';
+import { getExtApi, sendMessage } from '../lib/send.js';
 
 /**
  * The question a passkey request puts to the person.
@@ -13,6 +13,21 @@ import { sendMessage } from '../lib/send.js';
 const row =
   'block w-full rounded-lg border px-3 py-2.5 text-left hover:border-primary-400 hover:bg-primary-50 disabled:opacity-50';
 
+/**
+ * Ask the background about this request. The browser may have stopped the
+ * worker that knew it; the page then hands it to the next one, a moment later.
+ * "Gone" is only believed once that has had time to happen.
+ */
+async function askAbout(message) {
+  let res;
+  for (const pause of [0, 300, 700, 1500]) {
+    if (pause) await new Promise((resolve) => setTimeout(resolve, pause));
+    res = await sendMessage(message);
+    if (!res.gone) break;
+  }
+  return res;
+}
+
 export function PasskeyPrompt({ id }) {
   const [request, setRequest] = useState(null);
   const [choice, setChoice] = useState('');
@@ -21,7 +36,7 @@ export function PasskeyPrompt({ id }) {
   const [error, setError] = useState('');
 
   const load = useCallback(async () => {
-    const res = await sendMessage({ type: 'PASSKEY_PENDING', payload: { id } });
+    const res = await askAbout({ type: 'PASSKEY_PENDING', payload: { id } });
     if (!res.success) {
       if (res.gone) window.close();
       else setError(res.error || 'Could not reach MarkSyncr');
@@ -35,10 +50,32 @@ export function PasskeyPrompt({ id }) {
   useEffect(() => {
     load();
   }, [load]);
+  // Tell the background which question this window shows, and tell the next
+  // worker too when the browser stops this one: that is how it finds us.
+  useEffect(() => {
+    let port = null;
+    let closed = false;
+    const connect = () => {
+      if (closed) return;
+      try {
+        port = getExtApi().runtime.connect({ name: 'marksyncr-passkey-window' });
+        port.onDisconnect.addListener(() => setTimeout(connect, 100));
+        port.postMessage({ id });
+      } catch {
+        // The extension itself was updated or removed.
+        window.close();
+      }
+    };
+    connect();
+    return () => {
+      closed = true;
+      port?.disconnect();
+    };
+  }, [id]);
   // Reading takes as long as it takes; the background must not nod off.
   useEffect(() => {
     const beat = setInterval(async () => {
-      const res = await sendMessage({ type: 'PASSKEY_PENDING', payload: { id } });
+      const res = await askAbout({ type: 'PASSKEY_PENDING', payload: { id } });
       if (res.gone) window.close();
     }, 15_000);
     return () => clearInterval(beat);
@@ -47,7 +84,7 @@ export function PasskeyPrompt({ id }) {
   const answer = async (action, picked) => {
     setError('');
     setBusy(true);
-    const res = await sendMessage({
+    const res = await askAbout({
       type: 'PASSKEY_ANSWER',
       payload: { id, action, choice: picked },
     });
@@ -62,7 +99,9 @@ export function PasskeyPrompt({ id }) {
   }
 
   const get = request.kind === 'get';
-  const chosen = get ? request.passkeys?.find((passkey) => passkey.id === choice) : null;
+  const passkeys = request.passkeys || [];
+  const unasked = (request.unasked || []).filter(Boolean);
+  const chosen = get ? passkeys.find((passkey) => passkey.id === choice) : null;
 
   const submit = async (event) => {
     event.preventDefault();
@@ -131,16 +170,34 @@ export function PasskeyPrompt({ id }) {
           </button>
           {other}
         </>
+      ) : request.error ? (
+        <>
+          <p className="rounded-lg bg-red-50 px-3 py-2 text-xs text-red-700" role="alert">
+            Your vault is unlocked, but could not be read: {request.error}
+          </p>
+          <button
+            type="button"
+            onClick={load}
+            className="w-full rounded-lg bg-primary-600 py-2 text-sm font-medium text-white hover:bg-primary-700"
+          >
+            Try again
+          </button>
+          {other}
+        </>
       ) : (
         <form onSubmit={submit} className="space-y-3">
-          {get && request.passkeys.length === 0 && (
+          {get && passkeys.length === 0 && (
             <p className="text-sm text-slate-700">
-              There is no passkey for {request.host} in your vault.
+              {request.unasked?.length > 0
+                ? `Your vault has a passkey for ${request.rpId}${
+                    unasked.length > 0 ? ` (${unasked.join(', ')})` : ''
+                  }, but ${request.host} is asking for a different one. Sign in another way, then add a new passkey in your account there and save it here.`
+                : `There is no passkey for ${request.host} in your vault. If Bitwarden has it, import from Bitwarden again. If not, sign in another way, then add a new passkey in your account there and save it here.`}
             </p>
           )}
           <div className="max-h-64 space-y-1.5 overflow-auto" role="radiogroup">
             {(get
-              ? request.passkeys.map((passkey) => ({ ...passkey, detail: passkey.user }))
+              ? passkeys.map((passkey) => ({ ...passkey, detail: passkey.user }))
               : [
                   { id: '', name: 'Save as a new login', detail: request.user },
                   ...request.logins.map((login) => ({
@@ -179,9 +236,9 @@ export function PasskeyPrompt({ id }) {
               className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
             />
           )}
-          {(error || request.error) && (
+          {error && (
             <p className="rounded-lg bg-red-50 px-3 py-2 text-xs text-red-700" role="alert">
-              {error || request.error}
+              {error}
             </p>
           )}
           <div className="flex gap-2">
@@ -193,7 +250,7 @@ export function PasskeyPrompt({ id }) {
             >
               Cancel
             </button>
-            {(!get || request.passkeys.length > 0) && (
+            {(!get || passkeys.length > 0) && (
               <button
                 type="submit"
                 disabled={busy || (get && !choice)}

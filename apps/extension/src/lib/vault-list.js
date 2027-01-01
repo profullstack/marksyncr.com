@@ -21,6 +21,12 @@ export function filterItems(items, query) {
       item.folder,
       item.login?.username,
       ...(item.login?.uris || []).map((entry) => entry?.uri ?? entry),
+      // A login that is only a passkey has its account name in there.
+      ...(item.login?.fido2Credentials || []).flatMap((passkey) => [
+        passkey.userName,
+        passkey.userDisplayName,
+        passkey.rpId,
+      ]),
       item.identity?.email,
       item.identity?.firstName,
       item.identity?.lastName,
@@ -47,6 +53,7 @@ export function rowOf(item) {
     name: item.name || '',
     subtitle:
       item.login?.username ||
+      item.login?.fido2Credentials?.find((passkey) => passkey.userName)?.userName ||
       item.identity?.email ||
       name ||
       (number.length >= 4 ? `•••• ${number.slice(-4)}` : '') ||

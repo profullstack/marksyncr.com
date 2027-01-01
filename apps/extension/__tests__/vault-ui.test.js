@@ -78,6 +78,19 @@ describe('filterItems', () => {
   });
 });
 
+describe('a login that is only a passkey', () => {
+  const item = {
+    id: 'p',
+    type: 'login',
+    name: 'Shop',
+    login: { username: '', fido2Credentials: [{ userName: 'ann@example.com', rpId: 'shop.test' }] },
+  };
+  it('is found by its account and shows it', () => {
+    expect(filterItems([item], 'Ann@Example.com')).toEqual([item]);
+    expect(rowOf(item).subtitle).toBe('ann@example.com');
+  });
+});
+
 describe('assessPassword', () => {
   it('says nothing for an empty password', () => {
     expect(assessPassword('')).toMatchObject({ score: 0, label: '' });

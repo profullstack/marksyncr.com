@@ -27,6 +27,7 @@ import {
   signWithPasskey,
 } from '@marksyncr/vault';
 import {
+  getFreshItems,
   getUnlockedItems,
   getVaultStatus,
   isVerified,
@@ -40,6 +41,8 @@ import { isPublicSuffix, loginMatchScore, sameSite } from '../autofill/match.js'
 const FALLBACK = Object.freeze({ fallback: true });
 /** Port name the content script opens for one request. */
 export const PASSKEY_PORT = 'marksyncr-passkey';
+/** Port name of the window that asks the person (src/passkey/PasskeyPrompt.jsx). */
+export const PASSKEY_WINDOW_PORT = 'marksyncr-passkey-window';
 const WINDOW = Object.freeze({ width: 400, height: 560 });
 
 const refuse = (name, message) => ({ error: { name, message } });
@@ -84,6 +87,19 @@ export function matchingPasskeys(items, { rpId, allow }) {
   }
   return found.sort((a, b) =>
     String(b.passkey.creationDate).localeCompare(String(a.passkey.creationDate))
+  );
+}
+
+/**
+ * Passkeys kept for the site that it did not ask for. A site names the ones it
+ * knows, so these are for another account, or were removed there.
+ */
+function unaskedPasskeys(items, request) {
+  const asked = new Set(matchingPasskeys(items, request).map(({ passkey }) => passkey));
+  return items.flatMap((item) =>
+    passkeysOf(item)
+      .filter((passkey) => passkey.rpId === request.rpId && !asked.has(passkey))
+      .map((passkey) => ({ item, passkey }))
   );
 }
 
@@ -135,13 +151,49 @@ function settle(id, answer) {
   request.resolve(answer);
 }
 
-/** Open the window that asks. Resolves with what the page is to be told. */
-async function ask(request) {
+const UUID_RE = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+
+/** Our windows that are open now, by the id of the question in them. */
+const openWindows = new Map();
+/** How long a window gets to find the worker that took over. */
+const WINDOW_WAIT_MS = 3000;
+
+/** A window of ours says which question it is showing, for as long as it is open. */
+function onWindowPort(port) {
+  const windowId = port.sender?.tab?.windowId;
+  if (!isExtensionPage(port.sender) || windowId === undefined) return;
+  let id = null;
+  port.onMessage.addListener((message) => {
+    id = String(message?.id || '');
+    openWindows.set(id, windowId);
+  });
+  port.onDisconnect.addListener(() => openWindows.delete(id));
+}
+
+/** The browser window in which a question is still open, if it is. */
+async function windowAsking(id) {
+  for (const end = Date.now() + WINDOW_WAIT_MS; Date.now() < end; ) {
+    if (openWindows.has(id)) break;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return openWindows.get(id);
+}
+
+/**
+ * Open the window that asks. Resolves with what the page is to be told.
+ *
+ * @param {Object} request
+ * @param {{ resume?: string, asking?: (id: string) => void }} [link] `asking`
+ *   is told the question's id once it is being put to the person; `resume` is
+ *   that id coming back, after the worker that asked was stopped.
+ */
+async function ask(request, { resume, asking } = {}) {
   // One question per tab. A page that asks again has given up on the last one.
   for (const [id, other] of waiting) {
     if (other.tabId === request.tabId) settle(id, denied());
   }
-  const id = globalThis.crypto.randomUUID();
+  const resumed = Boolean(resume) && UUID_RE.test(resume) && !waiting.has(resume);
+  const id = resumed ? resume : globalThis.crypto.randomUUID();
   const answer = new Promise((resolve) => {
     waiting.set(id, {
       ...request,
@@ -150,6 +202,16 @@ async function ask(request) {
     });
   });
   request.onCancel(() => settle(id, denied()));
+  asking?.(id);
+
+  if (resumed) {
+    const windowId = await windowAsking(id);
+    const held = waiting.get(id);
+    // Closed while no worker was running to see it: that was a no.
+    if (windowId === undefined) settle(id, denied());
+    else if (held) held.windowId = windowId;
+    return answer;
+  }
 
   try {
     const at = await browser.windows.get(request.browserWindowId).catch(() => null);
@@ -208,7 +270,7 @@ const common = (payload, sender, site, onCancel) => ({
 });
 
 /** `navigator.credentials.create({ publicKey })` */
-export async function createForPage(payload, sender, onCancel = () => {}) {
+export async function createForPage(payload, sender, onCancel = () => {}, link = {}) {
   // A security key was asked for by name, or an algorithm this cannot do.
   if (payload?.attachment === 'cross-platform') return FALLBACK;
   const algorithms = Array.isArray(payload?.algorithms) ? payload.algorithms : [];
@@ -223,11 +285,25 @@ export async function createForPage(payload, sender, onCancel = () => {}) {
     userName: String(payload.userName || '').slice(0, 300),
     userDisplayName: String(payload.userDisplayName || '').slice(0, 300),
     exclude: Array.isArray(payload.exclude) ? payload.exclude.map(String) : [],
-  });
+  }, link);
+}
+
+/**
+ * The vault's items, to look for a passkey in. What this device holds may be
+ * older than a passkey added elsewhere, so nobody is told there is none before
+ * the server has been asked.
+ */
+async function itemsFor(request) {
+  const vault = await getUnlockedItems();
+  if (!vault.success || request.checked) return vault;
+  if (matchingPasskeys(vault.items, request).length > 0) return vault;
+  request.checked = true;
+  const fresh = await getFreshItems();
+  return fresh.success || fresh.locked ? fresh : vault;
 }
 
 /** `navigator.credentials.get({ publicKey })` */
-export async function getForPage(payload, sender, onCancel = () => {}) {
+export async function getForPage(payload, sender, onCancel = () => {}, link = {}) {
   const { site, answer } = await admit(payload, sender);
   if (!site) return answer;
   const request = {
@@ -235,12 +311,20 @@ export async function getForPage(payload, sender, onCancel = () => {}) {
     kind: 'get',
     allow: Array.isArray(payload.allow) ? payload.allow.map(String) : [],
   };
+  if (link.resume) return ask(request, link);
   // With the vault open and nothing saved for this site, stay out of the way.
-  // While it is locked that cannot be known, so the window asks.
-  const vault = await getUnlockedItems();
-  if (vault.success && matchingPasskeys(vault.items, request).length === 0) return FALLBACK;
-  if (!vault.success && !vault.locked) return FALLBACK;
-  return ask(request);
+  // While it is locked, or cannot be read, that is not known, so the window
+  // asks. It also explains when the site wants another passkey than the one
+  // kept for it, rather than the browser asking for a key nobody has.
+  const vault = await itemsFor(request);
+  if (
+    vault.success &&
+    matchingPasskeys(vault.items, request).length === 0 &&
+    unaskedPasskeys(vault.items, request).length === 0
+  ) {
+    return FALLBACK;
+  }
+  return ask(request, link);
 }
 
 /* ---------- passkeys offered in the sign-in field ("conditional" requests) ---------- */
@@ -374,14 +458,18 @@ async function pending(id) {
     rpName: request.rpName || '',
     user: request.userName || request.userDisplayName || '',
   };
-  const vault = await getUnlockedItems();
+  const vault = request.kind === 'get' ? await itemsFor(request) : await getUnlockedItems();
   if (vault.locked) {
     const status = await getVaultStatus();
     return { ...base, locked: true, exists: status.exists !== false };
   }
   if (!vault.success) return { ...base, error: vault.error };
   if (request.kind === 'get') {
-    return { ...base, passkeys: matchingPasskeys(vault.items, request).map(describe) };
+    return {
+      ...base,
+      passkeys: matchingPasskeys(vault.items, request).map(describe),
+      unasked: unaskedPasskeys(vault.items, request).map((match) => describe(match).user),
+    };
   }
   const has = matchingPasskeys(vault.items, { rpId: request.rpId, allow: request.exclude });
   return {
@@ -437,6 +525,10 @@ export function handlePasskeyMessage(message, sender) {
 
 /** One request per port: the port closing is the page going away or giving up. */
 function onPort(port) {
+  if (port.name === PASSKEY_WINDOW_PORT) {
+    onWindowPort(port);
+    return;
+  }
   if (port.name !== PASSKEY_PORT) return;
   let cancel = null;
   let over = false;
@@ -454,7 +546,12 @@ function onPort(port) {
     if (!handler) return;
     let answer;
     try {
-      answer = await handler(message.payload || {}, port.sender, onCancel);
+      answer = await handler(message.payload || {}, port.sender, onCancel, {
+        resume: typeof message.resume === 'string' ? message.resume : undefined,
+        asking: (id) => {
+          if (!over) port.postMessage({ asking: id });
+        },
+      });
     } catch (err) {
       console.error('[MarkSyncr] Passkey request failed:', err?.message);
       answer = FALLBACK;

@@ -956,4 +956,32 @@ describe('the copy on this device', () => {
     const again = await mod.importItems(now);
     expect(again).toMatchObject({ imported: 0, updated: 0, already: 3 });
   }, 30_000);
+
+  it('fills in notes and details an earlier import left empty, and replaces none', async () => {
+    const mod = await vaultWith('One', 'Two');
+    const { items } = await mod.getUnlockedItems();
+    await mod.saveItem({
+      ...items[1],
+      notes: 'mine',
+      fields: [{ name: 'PIN', value: '1111', type: 'text' }],
+    });
+    const details = {
+      notes: 'recovery codes',
+      fields: [
+        { name: 'PIN', value: '0000', type: 'text' },
+        { name: 'Answer', value: 'blue', type: 'hidden', hidden: true },
+      ],
+      history: [{ password: 'before', changedAt: '2026-01-01T00:00:00.000Z' }],
+    };
+    const res = await mod.importItems(
+      items.map((item) => ({ ...item, ...details, login: { ...item.login, totp: 'JBSWY3DP' } }))
+    );
+    expect(res).toMatchObject({ success: true, imported: 0, updated: 2 });
+
+    const { items: now } = await mod.listItems();
+    expect(now[0]).toMatchObject({ ...details, login: { password: 'hunter2', totp: 'JBSWY3DP' } });
+    expect(now[1].notes).toBe('mine');
+    expect(now[1].fields.map((field) => field.value)).toEqual(['1111', 'blue']);
+    expect(await mod.importItems(now)).toMatchObject({ updated: 0, already: 2 });
+  }, 30_000);
 });

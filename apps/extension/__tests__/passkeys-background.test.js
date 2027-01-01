@@ -6,9 +6,13 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createItem, createPasskey } from '@marksyncr/vault';
 
 const { state, browserMock } = vi.hoisted(() => {
-  const state = { items: [], locked: false, exists: true, prefs: { passkeys: true }, top: null, url: '' };
+  const state = { onConnect: null, fresh: null, error: '', items: [], locked: false, exists: true, prefs: { passkeys: true }, top: null, url: '' };
   const browserMock = {
-    runtime: { id: 'ext', getURL: (path) => `chrome-extension://ext/${path}` },
+    runtime: {
+      id: 'ext',
+      getURL: (path) => `chrome-extension://ext/${path}`,
+      onConnect: { addListener: (fn) => (state.onConnect = fn) },
+    },
     windows: {
       get: vi.fn(async () => null),
       create: vi.fn(async ({ url }) => {
@@ -22,9 +26,15 @@ const { state, browserMock } = vi.hoisted(() => {
 });
 vi.mock('webextension-polyfill', () => ({ default: browserMock }));
 vi.mock('../src/background/vault-session.js', () => ({
-  getUnlockedItems: vi.fn(async () =>
-    state.locked ? { success: false, locked: true } : { success: true, items: state.items }
-  ),
+  getUnlockedItems: vi.fn(async () => {
+    if (state.locked) return { success: false, locked: true };
+    if (state.error) return { success: false, error: state.error };
+    return { success: true, items: state.items };
+  }),
+  getFreshItems: vi.fn(async () => {
+    if (state.fresh) state.items = state.fresh;
+    return { success: true, items: state.items };
+  }),
   getVaultStatus: vi.fn(async () => ({ success: true, exists: state.exists })),
   isVerified: (item) => item.reprompt !== 1,
   saveItem: vi.fn(async (item) => {
@@ -40,7 +50,7 @@ vi.mock('../src/background/autofill.js', () => ({
   topFrameUrl: async () => state.top,
 }));
 
-const { createForPage, getForPage, offerForPage, passkeyRowsFor, handlePasskeyMessage, siteOf } =
+const { createForPage, getForPage, offerForPage, passkeyRowsFor, handlePasskeyMessage, initPasskeys, siteOf } =
   await import('../src/background/passkeys.js');
 
 const from = (url, frameId = 0) => ({ id: 'ext', url, frameId, tab: { id: 1, windowId: 2 } });
@@ -78,6 +88,8 @@ beforeEach(() => {
     prefs: { passkeys: true },
     top: null,
     url: '',
+    fresh: null,
+    error: '',
   });
   browserMock.windows.create.mockClear();
 });
@@ -123,6 +135,72 @@ describe('requests left to the browser', () => {
     const base = { challenge: 'YQ', userHandle: 'dQ' };
     expect(await createForPage({ ...base, attachment: 'cross-platform' }, PAGE)).toEqual(FALLBACK);
     expect(await createForPage({ ...base, algorithms: [-257] }, PAGE)).toEqual(FALLBACK);
+  });
+});
+
+describe('a passkey that seems to be missing', () => {
+  it('is looked for on the server before the browser is asked', async () => {
+    const mine = await loginWithPasskey('shop.test');
+    state.fresh = [mine.item];
+    const answer = getForPage({ challenge: 'YQ', rpId: 'shop.test' }, PAGE);
+    const shown = await windowAsk('PASSKEY_PENDING');
+    expect(shown.passkeys.map((p) => p.id)).toEqual([mine.id]);
+    await windowAsk('PASSKEY_ANSWER', { action: 'use', choice: mine.id });
+    expect((await answer).response).toBeTruthy();
+  });
+
+  it('is explained when the site asks for another one', async () => {
+    state.items = [(await loginWithPasskey('shop.test')).item];
+    const answer = getForPage({ challenge: 'YQ', rpId: 'shop.test', allow: ['b3RoZXI'] }, PAGE);
+    const shown = await windowAsk('PASSKEY_PENDING');
+    expect(shown).toMatchObject({ passkeys: [], unasked: ['ann'] });
+    await windowAsk('PASSKEY_ANSWER', { action: 'other' });
+    expect(await answer).toEqual(FALLBACK);
+  });
+
+  it('is not called missing when the vault could not be read', async () => {
+    state.error = 'offline';
+    const answer = getForPage({ challenge: 'YQ' }, PAGE);
+    expect(await windowAsk('PASSKEY_PENDING')).toMatchObject({ success: true, error: 'offline' });
+    await windowAsk('PASSKEY_ANSWER', { action: 'cancel' });
+    expect((await answer).error.name).toBe('NotAllowedError');
+  });
+});
+
+describe('a question whose worker was stopped', () => {
+  const id = '11111111-2222-4333-8444-555555555555';
+  const url = `chrome-extension://ext/passkey/index.html#${id}`;
+  const connectWindow = (sender) => {
+    initPasskeys();
+    state.onConnect({
+      name: 'marksyncr-passkey-window',
+      sender: { ...sender, tab: { id: 5, windowId: 9 } },
+      onMessage: { addListener: (fn) => fn({ id }) },
+      onDisconnect: { addListener: (fn) => (state.disconnect = fn) },
+    });
+  };
+
+  it('goes on in the window that is already open', async () => {
+    const mine = await loginWithPasskey('shop.test');
+    state.items = [mine.item];
+    connectWindow(ours);
+    const answer = getForPage({ challenge: 'YQ', rpId: 'shop.test' }, PAGE, () => {}, { resume: id });
+    state.url = url;
+    await vi.waitFor(async () =>
+      expect(await windowAsk('PASSKEY_PENDING')).toMatchObject({ success: true })
+    );
+    await windowAsk('PASSKEY_ANSWER', { action: 'use', choice: mine.id });
+    expect((await answer).response).toBeTruthy();
+    expect(browserMock.windows.create).not.toHaveBeenCalled();
+    expect(browserMock.windows.remove).toHaveBeenCalledWith(9);
+    state.disconnect();
+  });
+
+  it('is refused, not handed to the browser, when that window was closed', async () => {
+    // A web page saying it is the window does not count.
+    connectWindow(PAGE);
+    const answer = await getForPage({ challenge: 'YQ' }, PAGE, () => {}, { resume: id });
+    expect(answer.error.name).toBe('NotAllowedError');
   });
 });
 
