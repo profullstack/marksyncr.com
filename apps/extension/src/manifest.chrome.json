@@ -48,6 +48,10 @@
     ]
   },
   "host_permissions": [
+    "https://identity.bitwarden.com/*",
+    "https://api.bitwarden.com/*",
+    "https://identity.bitwarden.eu/*",
+    "https://api.bitwarden.eu/*",
     "https://api.github.com/*",
     "https://api.dropboxapi.com/*",
     "https://content.dropboxapi.com/*",

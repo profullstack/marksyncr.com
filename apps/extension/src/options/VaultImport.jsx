@@ -7,6 +7,8 @@ import {
   parseOpenCredsImport,
   IMPORT_SOURCES,
 } from '@marksyncr/vault';
+import { sendMessage } from '../lib/send.js';
+import { BitwardenSignIn } from './BitwardenSignIn.jsx';
 
 /**
  * Vault import, on the options page rather than in the popup.
@@ -29,22 +31,13 @@ import {
  * decrypted and parsed here and never leaves the browser.
  */
 
-function getExtApi() {
-  if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) return chrome;
-  if (typeof browser !== 'undefined' && browser.runtime?.sendMessage) return browser;
-  return null;
-}
-
-async function sendMessage(message) {
-  const api = getExtApi();
-  if (!api) return { success: false, error: 'Extension API unavailable' };
-  return api.runtime.sendMessage(message);
-}
-
 /** How often to ask the background how far the import has got. */
 const POLL_MS = 400;
 /** How often to look again while waiting for the vault to be unlocked. */
 const STATUS_POLL_MS = 2500;
+
+/** Times an import the browser cut short is picked up again without asking. */
+const MAX_RESUMES = 5;
 
 /** Where a file can come from. The choice only changes the instructions. */
 export const SOURCES = [
@@ -117,6 +110,12 @@ export function describeImport(parsed) {
   return { total: items.length, counts, notes, skipped: parsed?.skipped || [] };
 }
 
+/** What an account held, by kind, to check against once it is here. */
+function accountNotes(parsed) {
+  const { counts, notes } = describeImport(parsed);
+  return [`Bitwarden held ${counts.join(', ')}.`, ...notes];
+}
+
 /** The source to start on, read from the page address the popup linked to. */
 export function sourceFromHash(hash) {
   const wanted = String(hash || '').replace(/^#import-?/, '');
@@ -182,6 +181,45 @@ function Instructions({ source }) {
   );
 }
 
+/** Unlock the vault right here, rather than sending the person to the toolbar. */
+function UnlockHere({ onUnlocked }) {
+  const [password, setPassword] = useState('');
+  const [state, setState] = useState({ busy: false, error: '' });
+
+  const onSubmit = async (event) => {
+    event.preventDefault();
+    setState({ busy: true, error: '' });
+    const res = await sendMessage({ type: 'VAULT_UNLOCK', payload: { password } });
+    setState({ busy: false, error: res.success ? '' : res.error || 'Could not unlock the vault.' });
+    if (!res.success) return;
+    setPassword('');
+    onUnlocked();
+  };
+
+  return (
+    <form onSubmit={onSubmit} className="mt-2 flex flex-wrap items-center gap-2">
+      <input
+        type="password"
+        aria-label="MarkSyncr vault password"
+        placeholder="MarkSyncr vault password"
+        value={password}
+        onChange={(e) => setPassword(e.target.value)}
+        disabled={state.busy}
+        autoComplete="off"
+        className="min-w-0 flex-1 rounded-lg border border-amber-300 bg-white px-3 py-2 text-sm text-slate-900"
+      />
+      <button
+        type="submit"
+        disabled={state.busy || !password}
+        className="rounded-lg bg-amber-700 px-4 py-2 text-sm font-medium text-white disabled:opacity-50"
+      >
+        {state.busy ? 'Unlocking…' : 'Unlock'}
+      </button>
+      {state.error && <p className="w-full text-red-700">{state.error}</p>}
+    </form>
+  );
+}
+
 export function VaultImport() {
   const fileRef = useRef(null);
   const pollRef = useRef(null);
@@ -214,7 +252,12 @@ export function VaultImport() {
     let cancelled = false;
     const check = async () => {
       const res = await sendMessage({ type: 'VAULT_STATUS' }).catch(() => null);
-      if (!cancelled && res?.success) setVault({ exists: res.exists, unlocked: res.unlocked });
+      if (cancelled || !res) return;
+      setVault(
+        res.success
+          ? { exists: res.exists, unlocked: res.unlocked }
+          : { unlocked: false, error: res.error }
+      );
     };
     check();
     const timer = setInterval(() => {
@@ -326,10 +369,14 @@ export function VaultImport() {
     }
   };
 
-  const finish = (result) => {
+  const finish = (result, origin) => {
     setBusy(false);
+    setJob(null);
     setDone({
       ...result,
+      account: origin.account,
+      notes: origin.account ? accountNotes(origin.parsed) : [],
+      skipped: origin.account ? origin.parsed.skipped : [],
       fileName: file?.name || 'the export file',
       // Whether the file on disk is readable by anyone who finds it.
       inTheClear:
@@ -341,50 +388,64 @@ export function VaultImport() {
     setSecret('');
   };
 
-  const startPolling = () => {
+  const startPolling = (origin) => {
     clearInterval(pollRef.current);
-    pollRef.current = setInterval(async () => {
+    const timer = setInterval(async () => {
       const res = await sendMessage({ type: 'VAULT_IMPORT_PROGRESS' });
-      if (!res?.success) return;
+      // An answer to a question asked before polling stopped is out of date.
+      if (!res?.success || pollRef.current !== timer) return;
       if (!res.job) {
-        // The service worker was restarted and lost the job. Say so rather than
-        // leaving a progress bar frozen at whatever it last showed.
-        clearInterval(pollRef.current);
+        // The browser stopped the worker and the job went with it. What is
+        // stored is recognised, so starting again only sends the rest.
+        clearInterval(timer);
+        pollRef.current = null;
+        if (origin.resumes < MAX_RESUMES) {
+          runImport({ ...origin, resumes: origin.resumes + 1 });
+          return;
+        }
         setBusy(false);
         // The bar would otherwise sit beside the error, still claiming the
         // import "continues in the background".
         setJob(null);
         setMessage({
           type: 'error',
-          text: 'The import was interrupted. Import the same file again to carry on — items already stored are recognised and skipped.',
+          text: 'The import keeps being interrupted. Run it again to carry on: items already stored are recognised and skipped.',
         });
         return;
       }
       setJob(res.job);
       if (!res.job.running) {
-        clearInterval(pollRef.current);
-        finish({
-          imported: res.job.imported,
-          already: res.job.already || 0,
-          updated: res.job.updated || 0,
-          failed: res.job.failed || 0,
-          failures: res.job.failures || [],
-        });
+        clearInterval(timer);
+        pollRef.current = null;
+        if (res.job.error) setMessage({ type: 'error', text: res.job.error });
+        finish(
+          {
+            imported: res.job.imported,
+            already: res.job.already || 0,
+            updated: res.job.updated || 0,
+            failed: res.job.failed || 0,
+            failures: res.job.failures || [],
+          },
+          origin
+        );
       }
     }, POLL_MS);
+    pollRef.current = timer;
   };
 
-  const onImport = async () => {
-    if (!parsed?.items.length) return;
+  /**
+   * @param {{ parsed: Object, account: boolean, resumes: number }} origin what
+   *   is being imported, whether it came from an account, and how many times
+   *   this has been picked up after the browser stopped it
+   */
+  const runImport = async (origin) => {
     setBusy(true);
     setMessage(null);
 
-    // A rejected message (the extension was reloaded under this page, say) must
-    // not leave every control disabled with nothing said.
     const res = await sendMessage({
       type: 'VAULT_IMPORT',
-      payload: { items: parsed.items },
-    }).catch((err) => ({ success: false, error: err?.message }));
+      payload: { items: origin.parsed.items },
+    });
 
     if (!res?.success) {
       setBusy(false);
@@ -393,20 +454,23 @@ export function VaultImport() {
       setMessage({
         type: 'error',
         text: res?.locked
-          ? 'The vault is locked. Unlock it from the MarkSyncr toolbar button, then press Import again.'
+          ? 'The vault is locked. Unlock it above, then press Import again.'
           : res?.error || 'Import failed.',
       });
       return;
     }
 
     if (res.finished) {
-      finish({
-        imported: res.imported,
-        already: res.already || 0,
-        updated: res.updated || 0,
-        failed: res.failures?.length || 0,
-        failures: res.failures || [],
-      });
+      finish(
+        {
+          imported: res.imported,
+          already: res.already || 0,
+          updated: res.updated || 0,
+          failed: res.failures?.length || 0,
+          failures: res.failures || [],
+        },
+        origin
+      );
       return;
     }
 
@@ -419,7 +483,19 @@ export function VaultImport() {
       running: true,
       failures: [],
     });
-    startPolling();
+    startPolling(origin);
+  };
+
+  const fromAccount = Boolean(parsed) && !file;
+  const onImport = () => {
+    if (parsed?.items.length) runImport({ parsed, account: fromAccount, resumes: 0 });
+  };
+
+  /** A Bitwarden account was read: that was the one click, so carry straight on. */
+  const onVault = (result) => {
+    setDone(null);
+    if (!present(result)) return;
+    runImport({ parsed: result, account: true, resumes: 0 });
   };
 
   const isBitwardenProtected = kind === 'bitwarden-protected';
@@ -437,9 +513,14 @@ export function VaultImport() {
     <div className="space-y-4">
       {locked && (
         <div className="rounded-lg bg-amber-50 px-4 py-3 text-sm text-amber-800" role="status">
-          {vault.exists === false
-            ? 'There is no vault to import into yet. Open MarkSyncr from the toolbar, go to Vault and set one up, then come back to this page.'
-            : 'Your vault is locked. Open MarkSyncr from the toolbar and unlock it; this page will notice.'}
+          {vault.error
+            ? `${vault.error} If you are signed out, open MarkSyncr from the toolbar and sign in; this page will notice.`
+            : vault.exists === false
+              ? 'There is no vault to import into yet. Open MarkSyncr from the toolbar, go to Vault and set one up, then come back to this page.'
+              : 'Your MarkSyncr vault is locked. Unlock it to import.'}
+          {!vault.error && vault.exists !== false && (
+            <UnlockHere onUnlocked={() => setVault({ exists: true, unlocked: true })} />
+          )}
         </div>
       )}
 
@@ -466,7 +547,14 @@ export function VaultImport() {
         </div>
       </div>
 
-      <Instructions source={source} />
+      {source === 'bitwarden' && !file && !parsed && !done && (
+        <>
+          <BitwardenSignIn disabled={Boolean(locked) || busy} onVault={onVault} />
+          <p className="text-sm font-medium text-slate-900">Or use an export file</p>
+        </>
+      )}
+
+      {!fromAccount && !done?.account && <Instructions source={source} />}
 
       {message && (
         <div
@@ -479,15 +567,17 @@ export function VaultImport() {
         </div>
       )}
 
-      <input
-        ref={fileRef}
-        type="file"
-        aria-label="Export file"
-        accept=".csv,text/csv,.opencreds,.json,application/json,application/vnd.logicsrc.opencreds+json"
-        onChange={onPick}
-        disabled={busy || opening}
-        className="block w-full text-sm text-slate-600 file:mr-3 file:rounded-lg file:border file:border-slate-300 file:bg-white file:px-4 file:py-2 file:text-sm file:font-medium file:text-slate-700 hover:file:bg-slate-50"
-      />
+      {!fromAccount && !done?.account && (
+        <input
+          ref={fileRef}
+          type="file"
+          aria-label="Export file"
+          accept=".csv,text/csv,.opencreds,.json,application/json,application/vnd.logicsrc.opencreds+json"
+          onChange={onPick}
+          disabled={busy || opening}
+          className="block w-full text-sm text-slate-600 file:mr-3 file:rounded-lg file:border file:border-slate-300 file:bg-white file:px-4 file:py-2 file:text-sm file:font-medium file:text-slate-700 hover:file:bg-slate-50"
+        />
+      )}
 
       {file && isBitwardenProtected && unopened && (
         <p className="text-sm text-slate-600">
@@ -590,7 +680,7 @@ export function VaultImport() {
       {preview && !done && (
         <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 text-sm text-slate-700">
           <p>
-            <span className="font-medium">{file?.name}</span> holds{' '}
+            <span className="font-medium">{file?.name || 'Your Bitwarden vault'}</span> holds{' '}
             <span className="font-medium">{preview.counts.join(', ')}</span>
             {kind === 'csv' && parsed?.source && IMPORT_SOURCES[parsed.source]
               ? `, in ${IMPORT_SOURCES[parsed.source].label}'s CSV layout`
@@ -625,7 +715,8 @@ export function VaultImport() {
             </details>
           )}
           <p className="mt-2 text-xs text-slate-500">
-            Nothing has been written yet. Importing the same file twice does not duplicate anything.
+            {busy ? '' : 'Nothing has been written yet. '}Importing the same thing twice does not
+            duplicate anything.
           </p>
         </div>
       )}
@@ -662,10 +753,31 @@ export function VaultImport() {
             {done.failed ? `, ${done.failed} failed` : ''}.
           </p>
           <p className="mt-1">
-            {done.inTheClear
+            {done.account
+              ? 'Your Bitwarden account was not changed. You can turn off the Bitwarden extension once you have checked that everything is here.'
+              : done.inTheClear
               ? `Now delete ${done.fileName} from your computer, and empty the trash: it holds every password in the clear.`
               : `${done.fileName} is still encrypted with its password. Delete it once you are sure everything came across.`}
           </p>
+          {done.notes.length > 0 && (
+            <ul className="mt-2 list-disc space-y-1 pl-5">
+              {done.notes.map((note) => (
+                <li key={note}>{note}</li>
+              ))}
+            </ul>
+          )}
+          {done.skipped.length > 0 && (
+            <details className="mt-2">
+              <summary className="cursor-pointer font-medium">
+                {done.skipped.length} left out
+              </summary>
+              <ul className="mt-1 space-y-0.5">
+                {done.skipped.slice(0, 50).map((row, i) => (
+                  <li key={i}>{row.reason}</li>
+                ))}
+              </ul>
+            </details>
+          )}
           {done.failures.length > 0 && (
             <details className="mt-2">
               <summary className="cursor-pointer font-medium">
@@ -706,7 +818,7 @@ export function VaultImport() {
             }}
             className="rounded-lg border border-slate-300 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
           >
-            {done ? 'Import another file' : 'Choose another file'}
+            {done?.account ? 'Import again' : done ? 'Import another file' : 'Choose another file'}
           </button>
         )}
       </div>

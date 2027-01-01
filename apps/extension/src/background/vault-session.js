@@ -852,8 +852,20 @@ export function getImportProgress() {
   return { success: true, job: { ...importJob, failures: importJob.failures.slice(0, 20) } };
 }
 
-/** What makes two logins the same one, whatever ids they arrived under. */
-function loginIdentity(item) {
+/** What makes two items the same one, whatever ids they arrived under. */
+function sameness(item) {
+  if (item.type === 'card') {
+    const { number, expMonth, expYear } = item.card || {};
+    const digits = String(number || '').replace(/\D/g, '');
+    if (!digits) return null;
+    return JSON.stringify(['card', digits, Number(expMonth) || 0, Number(expYear) % 100 || 0]);
+  }
+  if (item.type === 'identity') {
+    const filled = Object.entries(item.identity || {})
+      .filter(([, value]) => value)
+      .sort(([a], [b]) => (a < b ? -1 : 1));
+    return filled.length ? JSON.stringify(['identity', item.name, filled]) : null;
+  }
   if (item.type !== 'login') return null;
   const { username = '', password = '', uris = [] } = item.login || {};
   if (!username && !password) return null;
@@ -943,23 +955,25 @@ export async function importItems(items) {
   };
   const job = importJob;
 
-  const vault = await getUnlockedItems();
+  // Whatever goes wrong here has to end the job. One left "running" refuses
+  // every later import until the extension is reloaded.
+  const vault = await getUnlockedItems().catch((err) => ({ success: false, error: err?.message }));
   if (!vault.success) {
     job.running = false;
     job.error = vault.error;
     return { success: false, locked: vault.locked, error: vault.error };
   }
   const storedById = new Map(vault.items.map((item) => [item.id, item]));
-  const storedLogins = new Map();
+  const storedAlike = new Map();
   for (const item of vault.items) {
-    const identity = loginIdentity(item);
-    if (identity) storedLogins.set(identity, item);
+    const key = sameness(item);
+    if (key) storedAlike.set(key, item);
   }
   const queue = [];
   /** By id, so two rows of the file about one stored item make one write. */
   const merging = new Map();
   for (const item of incoming) {
-    const stored = storedById.get(item.id) || storedLogins.get(loginIdentity(item));
+    const stored = storedById.get(item.id) || storedAlike.get(sameness(item));
     if (!stored) {
       queue.push(item);
       continue;
@@ -979,9 +993,8 @@ export async function importItems(items) {
   // looks exactly like a hang from the options page. Encryption still happens
   // per item — each row carries its own IV — but the network no longer does.
   let next = 0;
-  let bulkSupported = true;
 
-  /** Send one batch, falling back to single posts on an older server. */
+  /** Send one batch, or its items one by one when the server refuses it whole. */
   const sendBatch = async (batch) => {
     const rows = [];
     for (const item of batch) {
@@ -995,17 +1008,17 @@ export async function importItems(items) {
     }
     if (rows.length === 0) return;
 
-    if (bulkSupported) {
-      const result = await createVaultItems(rows.map((r) => r.row));
-      if (result) {
+    const result = await createVaultItems(rows.map((r) => r.row));
+    if (!result.refused) {
+      if (result.failed) {
+        job.failed += rows.length;
+        job.failures.push(...rows.map(({ item }) => ({ name: item.name, reason: result.failed })));
+      } else {
         job.imported += result.created;
         job.already += result.already;
-        job.done += rows.length;
-        return;
       }
-      // Only decided once: a server without the batch route will not grow one
-      // mid-import, and retrying it per batch would double every request.
-      bulkSupported = false;
+      job.done += rows.length;
+      return;
     }
 
     for (const { item, row } of rows) {

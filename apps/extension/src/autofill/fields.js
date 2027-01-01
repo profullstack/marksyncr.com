@@ -94,6 +94,11 @@ export function fieldHints(el) {
     .toLowerCase();
 }
 
+/** "card_expMonth" → "card exp month", so a word in a name can be found. */
+function splitWords(text) {
+  return String(text || '').trim().replace(/([a-z])([A-Z])/g, '$1 $2').replace(/_/g, ' ');
+}
+
 /** The autocomplete tokens, e.g. "section-a shipping cc-number" → [..]. */
 function autocompleteTokens(el) {
   return String(el.getAttribute?.('autocomplete') || '')
@@ -140,8 +145,13 @@ export function classifyField(el) {
   }
   if (tokens.includes('current-password') || tokens.includes('new-password')) return 'password';
 
+  // "cc_exp_month" has no word boundary before "exp", so the names are also
+  // tried with their words apart. Not for the security code, whose short
+  // patterns ("cid") turn up inside other names.
+  const apart = `${splitWords(el.name)} ${splitWords(el.id)}`.toLowerCase();
   for (const [kind, pattern] of CARD_PATTERNS) {
-    if (pattern.test(hints)) {
+    const inName = kind === 'ccCsc' ? /\b(cvc|cvv)2?\b/.test(apart) : pattern.test(apart);
+    if (inName || pattern.test(hints)) {
       if (kind === 'ccExpMonth' || kind === 'ccExpYear' || kind === 'ccType') return kind;
       if (el.tagName === 'SELECT') continue;
       return kind;
@@ -162,11 +172,18 @@ export function classifyField(el) {
  * 2" has to be tried before "address", and "company name" before "name".
  */
 const IDENTITY_PARTS = [
+  ['title', ['honorific-prefix'], /^title$|salutation|^prefix$/i],
   ['firstName', ['given-name'], /first.?name|given.?name|\bfname\b|forename/i],
   ['middleName', ['additional-name'], /middle.?(name|initial)|\bmname\b/i],
   ['lastName', ['family-name'], /last.?name|family.?name|surname|\blname\b/i],
   ['company', ['organization'], /company|organi[sz]ation|business.?name/i],
+  [
+    'emailAgain',
+    [],
+    /(confirm|repeat|re-?(enter|type)|verify).{0,14}e-?mail|e-?mail.{0,6}(confirm|again|repeat|2\b)/i,
+  ],
   ['email', ['email'], /e-?mail/i],
+  ['username', [], /user.?name/i],
   ['phone', ['tel', 'tel-national'], /\bphone|telephone|mobile|\btel\b/i],
   ['address2', ['address-line2'], /address.?(line.?)?2|apartment|\bapt\b|\bsuite\b|\bunit\b/i],
   ['address3', ['address-line3'], /address.?(line.?)?3/i],
@@ -174,32 +191,45 @@ const IDENTITY_PARTS = [
   ['city', ['address-level2'], /\bcity\b|\btown\b|locality/i],
   ['state', ['address-level1'], /\bstate\b|province|region|county/i],
   ['postalCode', ['postal-code'], /\bzip\b|zip.?code|post(al)?.?code/i],
-  ['country', ['country', 'country-name'], /country/i],
+  ['country', ['country', 'country-name'], /country(?!.?(code|calling))/i],
+  ['ssn', [], /\bssn\b|social.?security/i],
+  ['passportNumber', [], /passport/i],
+  ['licenseNumber', [], /(driv\w*.{0,4}licen[cs]e|licen[cs]e.?(no|num))/i],
   ['name', ['name'], /full.?name|your.?name|^name$/i],
 ];
 
+/** The parts a drop-down can hold. A phone's is its country code, not the phone. */
+const SELECT_PARTS = new Set(['title', 'city', 'state', 'country']);
+
 /** Which part of a name and address a field asks for, or null. */
 export function classifyIdentity(el) {
-  if (!el || (el.tagName !== 'SELECT' && !isTextLike(el))) return null;
+  const isSelect = el?.tagName === 'SELECT';
+  if (!el || (!isSelect && el.tagName !== 'TEXTAREA' && !isTextLike(el))) return null;
   if ((el.getAttribute('type') || '').toLowerCase() === 'password') return null;
   const tokens = autocompleteTokens(el);
   for (const [part, names] of IDENTITY_PARTS) {
+    if (isSelect && !SELECT_PARTS.has(part)) continue;
     if (tokens.some((token) => names.includes(token))) return part;
   }
   if (CARD_KINDS.includes(classifyField(el))) return null;
   const hints = [el.name, el.id, el.getAttribute('placeholder'), labelText(el)]
     .filter(Boolean)
-    .map((hint) => hint.trim().replace(/([a-z])([A-Z])/g, '$1 $2').replace(/_/g, ' '));
+    .map(splitWords);
   for (const [part, , pattern] of IDENTITY_PARTS) {
+    if (isSelect && !SELECT_PARTS.has(part)) continue;
+    // A box for a long answer is only ever a whole address here.
+    if (el.tagName === 'TEXTAREA' && part !== 'address1') continue;
     if (hints.some((hint) => pattern.test(hint))) return part;
   }
+  if ((el.getAttribute('type') || '').toLowerCase() === 'email') return 'email';
   return null;
 }
 
 /**
  * The name-and-address fields around a focused element, or null. One such
  * field alone is not a form to fill an identity into: a newsletter box asks
- * for an email, a search page for a city.
+ * for an email, a search page for a city. A name and something else is, and so
+ * is an email asked for by a form that makes an account.
  * @param {Element|null} focused
  * @param {{ isVisible?: (el: Element) => boolean, root?: Document }} [opts]
  * @returns {Object<string, Element>|null}
@@ -208,22 +238,76 @@ export function findIdentityFields(focused, opts = {}) {
   const visible = opts.isVisible || isVisible;
   if (focused && !classifyIdentity(focused)) return null;
   const scope = focused ? scopeOf(focused) : opts.root;
-  const found = {};
-  for (const el of fieldsIn(scope, visible)) {
+  const all = fieldsIn(scope, visible, 'input, select, textarea');
+  const byPart = {};
+  for (const el of all) {
     const part = classifyIdentity(el);
-    if (part && !found[part]) found[part] = el;
+    if (part) (byPart[part] ||= []).push(el);
   }
-  return Object.keys(found).length >= 3 ? found : null;
+  // A checkout can hold two addresses: the second first name goes with the
+  // second city. What is asked for only once belongs to both.
+  const nth = focused ? Math.max(0, (byPart[classifyIdentity(focused)] || []).indexOf(focused)) : 0;
+  const found = {};
+  for (const [part, els] of Object.entries(byPart)) found[part] = els[Math.min(nth, els.length - 1)];
+  const count = Object.keys(found).length;
+  const named = found.name || found.firstName || found.lastName;
+  const joining = found.email && looksLikeSignup(scope, visible);
+  return count >= 3 || (count === 2 && named) || joining ? found : null;
+}
+
+const SIGNUP_WORDS =
+  /sign.?up|regist(er|ration)|creat(e|ing).{0,20}account|new.?(account|customer|user)|\bjoin\b|get.?started/i;
+const SIGNIN_WORDS = /sign.?in|log.?[io]n/i;
+
+/**
+ * Whether the passwords in `scope` are being made rather than asked for.
+ * Most sites never say `new-password`, so what the form calls itself counts:
+ * its own name, its submit button, and the address of the page.
+ */
+export function looksLikeSignup(scope, visible = isVisible) {
+  const fields = fieldsIn(scope, visible);
+  const passwords = fields.filter((el) => classifyField(el) === 'password');
+  if (passwords.length === 0 || passwords.length > 2) return false;
+  const has = (token) => passwords.some((el) => autocompleteTokens(el).includes(token));
+  if (has('current-password')) return false;
+  if (has('new-password')) return true;
+  const isOld = (el) => /current|\bold\b|existing/i.test(`${fieldHints(el)} ${splitWords(el.name)} ${splitWords(el.id)}`);
+  if (passwords.some(isOld)) return false;
+  if (
+    passwords.length === 2 &&
+    /confirm|repeat|again|re-?(enter|type)|verify/i.test(fieldHints(passwords[1]))
+  ) {
+    return true;
+  }
+  const isForm = scope.tagName === 'FORM';
+  const button = Array.from(scope.querySelectorAll('button, input[type="submit"]'))
+    .filter((el) => visible(el) && (el.getAttribute('type') || 'submit') === 'submit')
+    .map((el) => el.textContent || el.value)
+    .join(' ');
+  // The button says it best: a sign-in form can sit on a page called /join.
+  if (SIGNUP_WORDS.test(button)) return true;
+  if (SIGNIN_WORDS.test(button)) return false;
+  const names = isForm
+    ? ['id', 'name', 'class', 'action'].map((name) => scope.getAttribute(name)).join(' ')
+    : '';
+  const path = (scope.ownerDocument || scope).location?.pathname || '';
+  return SIGNUP_WORDS.test(splitWords(names)) || SIGNUP_WORDS.test(path);
 }
 
 /**
  * The fields a new password goes in, or null when this is not a form that
- * makes one: the ones marked new, which leaves out "current password".
+ * makes one: the ones marked new, which leaves out "current password", or all
+ * of them on a form that is plainly a sign-up.
  * @param {Element} focused
  */
 export function findNewPasswordFields(focused, opts = {}) {
   const visible = opts.isVisible || isVisible;
-  if (!autocompleteTokens(focused).includes('new-password')) return null;
+  if (classifyField(focused) !== 'password') return null;
+  if (!autocompleteTokens(focused).includes('new-password')) {
+    const scope = scopeOf(focused);
+    if (!looksLikeSignup(scope, visible)) return null;
+    return fieldsIn(scope, visible).filter((el) => classifyField(el) === 'password');
+  }
   const fields = fieldsIn(scopeOf(focused), visible).filter((el) =>
     autocompleteTokens(el).includes('new-password')
   );
@@ -237,8 +321,8 @@ function scopeOf(el) {
   return el.form || el.closest?.('form') || el.ownerDocument;
 }
 
-function fieldsIn(scope, visible) {
-  return Array.from(scope.querySelectorAll('input, select')).filter((el) => visible(el));
+function fieldsIn(scope, visible, selector = 'input, select') {
+  return Array.from(scope.querySelectorAll(selector)).filter((el) => visible(el));
 }
 
 /**
@@ -325,8 +409,8 @@ export function findCardFields(focused, opts = {}) {
  */
 export function setFieldValue(el, value) {
   const view = el.ownerDocument?.defaultView || globalThis;
-  const proto =
-    el.tagName === 'SELECT' ? view.HTMLSelectElement?.prototype : view.HTMLInputElement?.prototype;
+  const type = { SELECT: 'HTMLSelectElement', TEXTAREA: 'HTMLTextAreaElement' }[el.tagName];
+  const proto = view[type || 'HTMLInputElement']?.prototype;
   const setter = proto && Object.getOwnPropertyDescriptor(proto, 'value')?.set;
 
   el.focus?.();
@@ -367,7 +451,9 @@ function selectOption(el, candidates) {
   // "01 - January", "Jan (01)": accept an option that starts with a candidate.
   for (const option of el.options || []) {
     const text = String(option.textContent || '').toLowerCase().trim();
-    if (wanted.some((w) => w.length > 1 && text.startsWith(w))) return option.value;
+    if (wanted.some((w) => w.length > 1 && text.startsWith(w) && !/^[a-z0-9]/.test(text.slice(w.length)))) {
+      return option.value;
+    }
   }
   return null;
 }
@@ -455,29 +541,91 @@ export function fillCard(fields, card) {
   return filled;
 }
 
+/** US states and territories, and Canadian provinces, by postal code. */
+const REGIONS =
+  'AL Alabama|AK Alaska|AZ Arizona|AR Arkansas|CA California|CO Colorado|CT Connecticut|DE Delaware|DC District of Columbia|FL Florida|GA Georgia|HI Hawaii|ID Idaho|IL Illinois|IN Indiana|IA Iowa|KS Kansas|KY Kentucky|LA Louisiana|ME Maine|MD Maryland|MA Massachusetts|MI Michigan|MN Minnesota|MS Mississippi|MO Missouri|MT Montana|NE Nebraska|NV Nevada|NH New Hampshire|NJ New Jersey|NM New Mexico|NY New York|NC North Carolina|ND North Dakota|OH Ohio|OK Oklahoma|OR Oregon|PA Pennsylvania|PR Puerto Rico|RI Rhode Island|SC South Carolina|SD South Dakota|TN Tennessee|TX Texas|UT Utah|VT Vermont|VA Virginia|WA Washington|WV West Virginia|WI Wisconsin|WY Wyoming|AB Alberta|BC British Columbia|MB Manitoba|NB New Brunswick|NL Newfoundland and Labrador|NS Nova Scotia|NT Northwest Territories|NU Nunavut|ON Ontario|PE Prince Edward Island|QC Quebec|SK Saskatchewan|YT Yukon'
+    .split('|')
+    .map((entry) => [entry.slice(0, 2), entry.slice(3)]);
+
+/** Other things people and sites call a country. */
+const COUNTRY_ALIASES = {
+  US: ['USA', 'United States of America'],
+  GB: ['UK', 'Great Britain'],
+  KR: ['South Korea'],
+  CZ: ['Czech Republic'],
+};
+
+let countries = null;
+/** Every country as [code, English name], from the browser's own list. */
+function countryList() {
+  if (countries) return countries;
+  countries = [];
+  try {
+    const names = new Intl.DisplayNames(['en'], { type: 'region', fallback: 'none' });
+    for (let a = 65; a <= 90; a += 1) {
+      for (let b = 65; b <= 90; b += 1) {
+        const code = String.fromCharCode(a, b);
+        const name = names.of(code);
+        if (name) countries.push([code, name]);
+      }
+    }
+  } catch {
+    /* only what was typed will match */
+  }
+  return countries;
+}
+
+/**
+ * The ways a saved state or country may be written: as saved, its code, and
+ * its name. A vault says "CA" where a form lists "California", or the reverse.
+ * @returns {{ code: string, all: string[] }}
+ */
+function waysToWrite(part, value) {
+  const lower = value.toLowerCase();
+  const list = part === 'state' ? REGIONS : part === 'country' ? countryList() : [];
+  const entry = list.find(([code, name]) => {
+    const aliases = part === 'country' ? COUNTRY_ALIASES[code] || [] : [];
+    return [code, name, ...aliases].some((way) => way.toLowerCase() === lower);
+  });
+  if (!entry) return { code: '', all: [value] };
+  const aliases = part === 'country' ? COUNTRY_ALIASES[entry[0]] || [] : [];
+  return { code: entry[0], all: [value, ...entry, ...aliases] };
+}
+
 /**
  * Fill a name-and-address form. A field that already holds something is left
  * alone: it is usually the country a site guessed, or what the person typed.
  * @param {Object<string, Element>} fields from {@link findIdentityFields}
  * @param {Object} identity the vault item's identity group
+ * @param {{ onlySelects?: boolean }} [opts] `onlySelects` for a second look at
+ *   drop-downs a page fills in after another choice, as with country and state
  * @returns {number} how many fields were filled
  */
-export function fillIdentity(fields, identity) {
+export function fillIdentity(fields, identity, opts = {}) {
   const values = {
     ...identity,
+    emailAgain: identity.email,
     name: [identity.firstName, identity.middleName, identity.lastName].filter(Boolean).join(' '),
   };
   let filled = 0;
-  for (const [part, el] of Object.entries(fields)) {
+  // The country first: choosing it is what fills the list of states.
+  const order = Object.entries(fields).sort(
+    ([a], [b]) => Number(b === 'country') - Number(a === 'country')
+  );
+  for (const [part, el] of order) {
     const value = String(values[part] || '').trim();
     if (!value) continue;
+    const { code, all } = waysToWrite(part, value);
     if (el.tagName === 'SELECT') {
-      const option = selectOption(el, [value]);
-      if (option === null) continue;
+      const option = selectOption(el, all);
+      if (option === null || option === el.value) continue;
       setFieldValue(el, option);
     } else {
-      if (el.value !== '') continue;
-      setFieldValue(el, value);
+      if (opts.onlySelects || el.value !== '') continue;
+      if (el.tagName === 'TEXTAREA') {
+        const lines = [identity.address1, identity.address2, identity.address3].filter(Boolean);
+        setFieldValue(el, lines.join('\n'));
+      } else setFieldValue(el, code && el.maxLength === 2 ? code : value);
     }
     filled += 1;
   }

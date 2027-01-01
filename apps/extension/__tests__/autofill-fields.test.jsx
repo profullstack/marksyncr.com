@@ -468,3 +468,70 @@ describe('where a new password goes', () => {
     expect(findNewPasswordFields($('#c'), { isVisible: visible })).toBeNull();
   });
 });
+
+describe('a sign-up form that says nothing about itself', () => {
+  const SIGNUP = `<form>
+    <input id="em" type="email" name="email"><input id="em2" name="confirm_email">
+    <input id="p1" type="password" name="password"><input id="p2" type="password" name="password_confirm">
+    <button>Create account</button></form>`;
+
+  it('takes an identity from its email box, and one new password in both', () => {
+    document.body.innerHTML = SIGNUP;
+    const fields = findIdentityFields($('#em'), { isVisible: visible });
+    fillIdentity(fields, { email: 'a@b.test' });
+    expect([$('#em').value, $('#em2').value]).toEqual(['a@b.test', 'a@b.test']);
+    expect(findNewPasswordFields($('#p1'), { isVisible: visible }).map((el) => el.id)).toEqual(['p1', 'p2']);
+  });
+
+  it('is not a sign-in form, nor a change of password', () => {
+    const signIn = `<input id="e" type="email"><input id="p" type="password">`;
+    for (const html of [
+      `<form id="login">${signIn}<button>Sign in</button></form>`,
+      `<form class="join">${signIn}<button>Log in</button></form>`,
+      `<form><input id="p" type="password" name="old_password"><input type="password" name="new_password"><button>Register change</button></form>`,
+    ]) {
+      document.body.innerHTML = html;
+      expect(findNewPasswordFields($('#p'), { isVisible: visible })).toBeNull();
+    }
+  });
+});
+
+describe('states, countries and phones', () => {
+  const fill = (html, identity) => {
+    document.body.innerHTML = `<form><input name="first_name"><input name="last_name">${html}</form>`;
+    fillIdentity(findIdentityFields(document.querySelector('input'), { isVisible: visible }), {
+      firstName: 'A',
+      ...identity,
+    });
+    return $('#x').value;
+  };
+
+  it('match whether saved and listed as a code or a name', () => {
+    const states = `<select id="x" name="state"><option value="">-</option><option value="6">California</option><option value="7">Colorado</option></select>`;
+    expect(fill(states, { state: 'CA' })).toBe('6');
+    expect(fill(`<input id="x" name="state" maxlength="2">`, { state: 'California' })).toBe('CA');
+    const countries = `<select id="x" name="country"><option value="">-</option><option>United States Minor Outlying Islands</option><option>United States of America</option><option>Germany</option></select>`;
+    expect(fill(countries, { country: 'US' })).toBe('United States of America');
+    expect(fill(countries, { country: 'de' })).toBe('Germany');
+    expect(fill(states, { state: 'Mazovia' })).toBe('');
+  });
+
+  it('puts the phone in its box, not its country code list', () => {
+    const phone = `<select name="phone_country_code"><option>+1</option></select><input id="x" name="phone">`;
+    expect(fill(phone, { phone: '4085551234' })).toBe('4085551234');
+  });
+
+  it('fills the address the person is in, of two', () => {
+    const block = (id) => `<input id="${id}-n" name="${id}_first_name"><input name="${id}_last_name"><input id="${id}-c" name="${id}_city">`;
+    document.body.innerHTML = `<form>${block('ship')}${block('bill')}</form>`;
+    fillIdentity(findIdentityFields($('#bill-n'), { isVisible: visible }), { city: 'Gdynia' });
+    expect([$('#ship-c').value, $('#bill-c').value]).toEqual(['', 'Gdynia']);
+  });
+});
+
+it('reads card field names written with underscores', () => {
+  document.body.innerHTML = `<select name="cc_exp_month"></select><select name="card_exp_year"></select><input name="card_cvc"><input name="utm_cid">`;
+  expect([...document.querySelectorAll('input, select')].map(classifyField)).toEqual([
+    'ccExpMonth', 'ccExpYear', 'ccCsc', null,
+  ]);
+});

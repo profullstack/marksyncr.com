@@ -448,7 +448,7 @@ describe('items', () => {
     // may not exist yet. Losing somebody's import to that would be worse than
     // being slow, so an unsupported batch drops back to single posts.
     const api = await import('../src/lib/vault-api.js');
-    api.createVaultItems.mockResolvedValueOnce(null);
+    api.createVaultItems.mockResolvedValueOnce({ refused: true });
 
     const mod = await loadModule();
     await mod.setupVault(PASSWORD);
@@ -467,6 +467,47 @@ describe('items', () => {
     expect(job.failed).toBe(0);
     expect(job.imported + job.already).toBe(120);
     expect(api.createVaultItem).toHaveBeenCalled();
+  });
+
+  it('sends only the refused batch one by one, not the whole import', async () => {
+    const api = await import('../src/lib/vault-api.js');
+    const mod = await loadModule();
+    await mod.setupVault(PASSWORD);
+    api.createVaultItem.mockClear();
+    api.createVaultItems.mockResolvedValueOnce({ refused: true });
+    await mod.importItems(
+      Array.from({ length: 500 }, (_, i) => mod.buildItem('login', { name: `Big ${i}` }))
+    );
+    await vi.waitFor(() => expect(mod.getImportProgress().job.running).toBe(false), {
+      timeout: 30_000,
+      interval: 50,
+    });
+    expect(mod.getImportProgress().job.imported).toBe(500);
+    // One batch of at most 200; which one is refused depends on timing.
+    expect(api.createVaultItem.mock.calls.length).toBeLessThanOrEqual(200);
+  });
+
+  it('is not left "running" when the vault cannot be loaded', async () => {
+    const api = await import('../src/lib/vault-api.js');
+    const mod = await loadModule();
+    await mod.setupVault(PASSWORD);
+    const item = mod.buildItem('login', { name: 'One' });
+    api.fetchVaultItems.mockRejectedValueOnce(new Error('Timed out'));
+    expect((await mod.importItems([item])).success).toBe(false);
+    expect(await mod.importItems([item])).toMatchObject({ success: true, imported: 1 });
+  });
+
+  it('knows a card and an identity it already has under another id', async () => {
+    const mod = await loadModule();
+    await mod.setupVault(PASSWORD);
+    const make = () => [
+      mod.buildItem('card', { name: 'Visa', card: { number: '4111 1111 1111 1111', expMonth: '09', expYear: '2031' } }),
+      mod.buildItem('identity', { name: 'Me', identity: { firstName: 'Ann', city: 'Oslo' } }),
+    ];
+    expect((await mod.importItems(make())).imported).toBe(2);
+    const again = make();
+    again[0].card = { ...again[0].card, number: '4111111111111111', expMonth: '9', expYear: '31' };
+    expect(await mod.importItems(again)).toMatchObject({ imported: 0, already: 2 });
   });
 
   it('counts already-stored items as present, so re-running resumes', async () => {

@@ -140,6 +140,12 @@ export {
 } from './bitwarden-crypto.js';
 
 export {
+  BITWARDEN_SERVERS,
+  BitwardenAccountError,
+  openBitwardenAccount,
+} from './bitwarden-account.js';
+
+export {
   SEALED_PREFIX,
   createSyncKey,
   openSyncPrivateKey,

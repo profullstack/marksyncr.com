@@ -107,7 +107,7 @@ export function timingSafeEqual(a, b) {
  *
  * This is the slow step that stands between a stolen database and a user's
  * vault, so the iteration count is a security parameter, not a tuning knob.
- * @param {string} password
+ * @param {string|Uint8Array} password
  * @param {Uint8Array} salt
  * @param {number} iterations
  * @param {number} lengthBytes
@@ -117,9 +117,8 @@ export async function pbkdf2(password, salt, iterations, lengthBytes = KEY_BYTES
   if (!Number.isInteger(iterations) || iterations < 1) {
     throw new Error('PBKDF2 iterations must be a positive integer');
   }
-  const keyMaterial = await subtle().importKey('raw', utf8Encode(password), 'PBKDF2', false, [
-    'deriveBits',
-  ]);
+  const secret = password instanceof Uint8Array ? password : utf8Encode(password);
+  const keyMaterial = await subtle().importKey('raw', secret, 'PBKDF2', false, ['deriveBits']);
   const bits = await subtle().deriveBits(
     { name: 'PBKDF2', salt, iterations, hash: 'SHA-256' },
     keyMaterial,

@@ -34,6 +34,7 @@ import {
   findIdentityFields,
   findNewPasswordFields,
   fillIdentity,
+  looksLikeSignup,
   setFieldValue,
   isVisible,
   captureLogin,
@@ -359,6 +360,29 @@ import {
     return node?.form || node?.closest?.('form') || node?.getRootNode?.() || document;
   }
 
+  /**
+   * Fill, then look again at lists the page loads once a country is chosen.
+   * By then the person is on to the next field, so focus goes back to where it
+   * was, and our own focusing is ignored only for as long as it lasts.
+   */
+  function fillWithIdentity(fields, identity) {
+    suppressUntil = Date.now() + 1500;
+    const filled = fillIdentity(fields, identity);
+    suppressUntil = Date.now() + 100;
+    if (fields.country && fields.state) {
+      setTimeout(() => {
+        const state = findIdentityFields(fields.country)?.state;
+        if (!state) return;
+        const active = deepActiveElement();
+        suppressUntil = Date.now() + 1500;
+        fillIdentity({ state }, identity, { onlySelects: state === fields.state });
+        if (deepActiveElement() !== active) active?.focus?.();
+        suppressUntil = 0;
+      }, 700);
+    }
+    return filled;
+  }
+
   async function pick(item) {
     const itemId = item.id;
     const field = anchor;
@@ -393,9 +417,9 @@ import {
         return;
       }
       const fields = findIdentityFields(field);
-      suppressUntil = Date.now() + 1500;
-      if (fields) fillIdentity(fields, res.identity);
-      filledScopes.add(scopeFor(field));
+      if (fields) fillWithIdentity(fields, res.identity);
+      // The password of a sign-up form is still to come, so offers go on there.
+      if (!looksLikeSignup(scopeFor(field))) filledScopes.add(scopeFor(field));
       closeMenu();
       return;
     }
@@ -440,14 +464,33 @@ import {
   let typedCard = false;
   const typedInto = new WeakSet();
 
-  /** What a field could be filled with: one of the query kinds, or null. */
-  function contextOf(field) {
+  /**
+   * What a field could be filled with: query kinds, the likeliest first. The
+   * email box of a sign-up form takes a saved login's username on one site and
+   * an identity's email on the next, so each is asked about in turn.
+   */
+  function contextsOf(field) {
     const kind = classifyField(field);
-    if (CARD_KINDS.includes(kind)) return findCardFields(field) ? 'card' : null;
+    if (CARD_KINDS.includes(kind)) return findCardFields(field) ? ['card'] : [];
     if (kind === 'password') everPassword.add(field);
-    if (kind && findLoginFields(field)) return 'login';
-    if (kind === 'password') return findNewPasswordFields(field) ? 'new-password' : null;
-    return findIdentityFields(field) ? 'identity' : null;
+    const contexts = [];
+    const login = kind && findLoginFields(field);
+    const joining = looksLikeSignup(scopeFor(field));
+    if (login && !joining) contexts.push('login');
+    if (kind === 'password') {
+      if (findNewPasswordFields(field)) contexts.push('new-password');
+    } else if (findIdentityFields(field)) contexts.push('identity');
+    if (login && joining) contexts.push('login');
+    return contexts;
+  }
+
+  /** Ask about each kind until one has something to offer. */
+  async function queryFirst(kinds) {
+    for (const kind of kinds) {
+      const res = await send('AUTOFILL_QUERY', { kind });
+      if (res && (res.locked || (res.items || []).length)) return { kind, res };
+    }
+    return null;
   }
 
   /** A frame too small to show a menu in: a processor's one-field iframe. */
@@ -459,19 +502,19 @@ import {
   let offerState = null;
   let focusSeq = 0;
   async function handleFocus(target) {
-    if (!(target instanceof HTMLInputElement || target instanceof HTMLSelectElement)) return;
+    if (!isField(target)) return;
     if (target === anchor) return;
     // Classifying also notes a password field, so it is still known as one
     // after a "show password" toggle; that happens whether or not the menu is
     // switched on.
-    const kind = contextOf(target);
+    const kinds = contextsOf(target);
     if (!prefs.inlineMenu || Date.now() < suppressUntil) return;
-    if (!kind) {
+    if (!kinds.length) {
       hide();
       return;
     }
 
-    if (kind === 'card' && frameTooSmall()) {
+    if (kinds[0] === 'card' && frameTooSmall()) {
       // The menu would be clipped to nothing in here, so the top frame is
       // asked to offer instead. Where it will not (a frame it does not
       // recognise as a payment processor), the button stays in this field,
@@ -485,14 +528,15 @@ import {
     }
 
     const seq = ++focusSeq;
-    const res = await send('AUTOFILL_QUERY', { kind });
+    const found = await queryFirst(kinds);
     if (seq !== focusSeq) return;
     // Stay out of the way where there is nothing to offer: show the button only
     // when something matches, or when unlocking would reveal matches.
-    if (!res || (!res.locked && !(res.items || []).length)) {
+    if (!found) {
       hide();
       return;
     }
+    const { kind, res } = found;
 
     anchor = target;
     anchorKind = kind;
@@ -508,7 +552,7 @@ import {
       prefs.menuOnFocus &&
       !dismissed.has(target) &&
       !filledScopes.has(scopeFor(target)) &&
-      target instanceof HTMLInputElement &&
+      !(target instanceof HTMLSelectElement) &&
       target.value === '';
     if (!offer) return;
     if (res.locked) {
@@ -589,7 +633,11 @@ import {
   /* --------------------------------------------- noticing what was typed */
 
   function isField(node) {
-    return node instanceof HTMLInputElement || node instanceof HTMLSelectElement;
+    return (
+      node instanceof HTMLInputElement ||
+      node instanceof HTMLSelectElement ||
+      node instanceof HTMLTextAreaElement
+    );
   }
 
   /** The background told the top frame a complete card is waiting on a submit. */
@@ -987,8 +1035,7 @@ import {
       if (!fields) return null;
       const res = await send('AUTOFILL_FILL', { kind: 'identity', itemId: message.itemId });
       if (!res?.success) return { success: false, error: res?.error || 'Could not fill that identity' };
-      suppressUntil = Date.now() + 1500;
-      return { success: true, filled: fillIdentity(fields, res.identity) };
+      return { success: true, filled: fillWithIdentity(fields, res.identity) };
     }
 
     if (message.kind === 'card') {
