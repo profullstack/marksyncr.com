@@ -19,7 +19,7 @@
     },
     "apps/extension": {
       "name": "@marksyncr/extension",
-      "version": "0.9.0",
+      "version": "0.12.1",
       "dependencies": {
         "@marksyncr/core": "workspace:*",
         "@marksyncr/sources": "workspace:*",
@@ -53,7 +53,7 @@
     },
     "apps/web": {
       "name": "@marksyncr/web",
-      "version": "0.9.0",
+      "version": "0.12.1",
       "dependencies": {
         "@marksyncr/core": "workspace:*",
         "@marksyncr/sources": "workspace:*",
@@ -66,7 +66,7 @@
         "@profullstack/profile": "0.1.8",
         "@profullstack/redeem-credits": "0.2.0",
         "@profullstack/stack": "^0.5.0",
-        "@profullstack/x402-gateway": "^0.20.0",
+        "@profullstack/x402-gateway": "^0.25.0",
         "@supabase/ssr": "^0.12.7",
         "@supabase/supabase-js": "^2.118.0",
         "next": "16.4.3",
@@ -97,7 +97,7 @@
     },
     "packages/core": {
       "name": "@marksyncr/core",
-      "version": "0.9.0",
+      "version": "0.12.1",
       "dependencies": {
         "@marksyncr/types": "workspace:*",
         "fuse.js": "^7.5.0",
@@ -108,7 +108,7 @@
     },
     "packages/sources": {
       "name": "@marksyncr/sources",
-      "version": "0.9.0",
+      "version": "0.12.1",
       "dependencies": {
         "@marksyncr/core": "workspace:*",
         "@marksyncr/types": "workspace:*",
@@ -120,14 +120,14 @@
     },
     "packages/types": {
       "name": "@marksyncr/types",
-      "version": "0.9.0",
+      "version": "0.12.1",
       "devDependencies": {
         "vitest": "^4.1.11",
       },
     },
     "packages/vault": {
       "name": "@marksyncr/vault",
-      "version": "0.9.0",
+      "version": "0.12.1",
       "dependencies": {
         "@noble/hashes": "^2.5.1",
       },
@@ -459,7 +459,7 @@
 
     "@profullstack/stack": ["@profullstack/stack@0.5.0", "", { "dependencies": { "@profullstack/emailer": "^1.0.1", "@profullstack/form-guard": "^0.1.1", "@profullstack/referrals": "^0.1.0" }, "peerDependencies": { "@supabase/ssr": ">=0.5.0", "next": ">=13.0.0", "react": ">=18.0.0" }, "optionalPeers": ["@supabase/ssr", "next", "react"] }, "sha512-LbXovIhyzLEq+a+y3q8KWC+jN1tJjvSoUiFEhpiEBisQn5U+iutIGHDgg16Lul74kQaFZeFlbp7CMPAVJ8KL6g=="],
 
-    "@profullstack/x402-gateway": ["@profullstack/x402-gateway@0.20.0", "", { "dependencies": { "@profullstack/keys": "^0.1.0" } }, "sha512-gdOAsrxwBw4REZJHSpFR8HnC5lmuqQJGDPV8SAqZX6CQTi4HY7ztwysGcd9dp70EDYugYcHERC5hIrFtAFi1dA=="],
+    "@profullstack/x402-gateway": ["@profullstack/x402-gateway@0.25.0", "", { "dependencies": { "@profullstack/keys": "^0.1.0" } }, "sha512-xgHkJwy3fm1troFXgJJF0iPNksXtdH1JXsIJbmWAeArsdR4Zdy9SpUXD9ee3uGM1PJCXZl2Y5jxXgJpvcg+w+Q=="],
 
     "@rolldown/binding-android-arm-eabi": ["@rolldown/binding-android-arm-eabi@1.2.19", "", { "os": "android", "cpu": "arm" }, "sha512-e+Ebe0WT+9tbXmNKPIiC8YrWAHYwug3m6i4p3rZGGulfZri1jtI4HslT+OZnFf/OIHowWF71DTlHwXBP2SiA7A=="],
 
