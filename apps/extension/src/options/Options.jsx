@@ -749,7 +749,7 @@ export function Options() {
           <Section
             id="import"
             title="Import into the vault"
-            description="Bring your passwords over from Bitwarden, 1Password, Chrome or an OpenCreds database. The file is read in this page and encrypted before anything is stored; MarkSyncr never sees its contents."
+            description="Bring your passwords over from Bitwarden, 1Password, Chrome or an OpenCreds database. It is read in this page and encrypted before anything is stored; MarkSyncr never sees the contents."
           >
             <VaultImport />
           </Section>

@@ -204,7 +204,7 @@ export function parseBitwardenJson(text) {
 }
 
 /** {@link parseBitwardenJson}, for a value that is already parsed. */
-function parseBitwardenObject(parsed) {
+export function parseBitwardenObject(parsed) {
   const refuse = (source, reason) => ({
     source,
     items: [],

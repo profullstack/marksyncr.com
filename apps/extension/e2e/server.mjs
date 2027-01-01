@@ -132,6 +132,37 @@ const PAGES = {
     </form>`
   ),
 
+  // A sign-up the way most sites write one: no autocomplete hints at all, and
+  // the states arrive once a country is chosen.
+  '/register': page(
+    'Join us',
+    `<form method="post" action="/welcome">
+      <label>First name <input id="fn" name="first_name"></label>
+      <label>Last name <input id="ln" name="last_name"></label>
+      <label>Email <input id="user" name="email" type="email"></label>
+      <label>Country <select id="co" name="country"><option value="">Choose</option><option>Poland</option><option>United States</option></select></label>
+      <label>State <select id="sa" name="state"><option value="">Choose a country</option></select></label>
+      <label>Password <input id="pass" name="password" type="password"></label>
+      <label>Confirm password <input id="pass2" name="password_confirm" type="password"></label>
+      <button id="go" type="submit">Create account</button>
+    </form>
+    <script>
+      document.getElementById('co').onchange = (e) => setTimeout(() => {
+        document.getElementById('sa').innerHTML = e.target.value === 'United States'
+          ? '<option value="">Choose</option><option>Alaska</option><option>California</option>' : '';
+      }, 200);
+    </script>`
+  ),
+  // The shortest sign-up there is.
+  '/join': page(
+    'Start',
+    `<form method="post" action="/welcome">
+      <label>Email <input id="user" name="email" type="email"></label>
+      <label>Password <input id="pass" name="password" type="password"></label>
+      <button id="go" type="submit">Sign up</button>
+    </form>`
+  ),
+
   // A checkout with the whole card in the page.
   '/checkout': page(
     'Checkout',
@@ -230,6 +261,10 @@ export async function startServer() {
     failNextUpdateWith: null,
     /** Milliseconds to hold every list of items back, or 0. */
     itemsDelayMs: 0,
+    /** Answers for Bitwarden's hosts: (path, body, headers) => { status, body }. */
+    bitwarden: null,
+    /** Status to refuse this many batches of items with, before taking them. */
+    refuseBatches: 0,
     /** Rows of the vault sent out so far. */
     rowsSent: 0,
     /** Status to answer every list of items with, or null for the items. */
@@ -263,6 +298,12 @@ export async function startServer() {
     const path = url.pathname;
 
     if (req.method === 'OPTIONS') return json(res, 204, {});
+
+    // Bitwarden's cloud, as far as an import needs it.
+    if (/^(identity|api)\.bitwarden\.com$/.test(host) && state.bitwarden) {
+      const answer = state.bitwarden(path, await readBody(req), req.headers);
+      return json(res, answer.status, answer.body);
+    }
 
     if (host === 'marksyncr.com') {
       const raw = await readBody(req);
@@ -312,6 +353,10 @@ export async function startServer() {
           if (!UUID_RE.test(row?.id) || !Number.isInteger(row.type) || !row.ciphertext || !row.iv) {
             return json(res, 400, { error: 'A valid item is required' });
           }
+        }
+        if (Array.isArray(body?.items) && state.refuseBatches > 0) {
+          state.refuseBatches -= 1;
+          return json(res, 503, { error: 'forced' });
         }
         let created = 0;
         const made = [];

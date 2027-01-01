@@ -123,31 +123,36 @@ export async function fetchVaultItems({ trash = false, since, onServerTime } = {
  * thousand round trips — minutes of waiting that looked indistinguishable from a
  * hang. The server takes a batch and reports how many were new.
  *
- * Returns null when the server has no batch route, so the caller can fall back
- * to one-at-a-time rather than losing the import against an older deployment.
+ * A batch the server will not take as a whole (one item in it is too large, or
+ * the deployment predates batching) is `{ refused: true }`: send its items one
+ * by one. Anything else that goes wrong is tried again before giving up, since
+ * a busy server is no reason to send nine thousand items singly.
  *
  * @param {Array<Object>} rows
- * @returns {Promise<{created: number, already: number}|null>}
+ * @returns {Promise<{created: number, already: number}|{refused: true}|{failed: string}>}
  */
 export async function createVaultItems(rows) {
-  try {
-    const response = await apiRequest('/api/vault/items', {
-      method: 'POST',
-      body: JSON.stringify({ items: rows }),
-    });
-    // A deployment that predates batching reads `{items:[...]}` as a single
-    // malformed item and rejects it. Say "unsupported" rather than "failed".
-    if (response.status === 400 || response.status === 404 || response.status === 405) {
-      return null;
+  let reason = 'Could not reach MarkSyncr';
+  for (const pause of [0, 1000, 4000]) {
+    if (pause) await new Promise((resolve) => setTimeout(resolve, pause));
+    try {
+      const response = await apiRequest('/api/vault/items', {
+        method: 'POST',
+        body: JSON.stringify({ items: rows }),
+      });
+      if ([400, 404, 405, 413].includes(response.status)) return { refused: true };
+      if (response.status === 401) return { failed: 'You are signed out of MarkSyncr' };
+      if (response.ok) {
+        const data = await response.json();
+        if (typeof data?.created !== 'number') return { refused: true };
+        return { created: data.created, already: data.already ?? 0 };
+      }
+      reason = `MarkSyncr answered ${response.status}`;
+    } catch (err) {
+      console.error('[MarkSyncr] Vault bulk create failed:', err?.message);
     }
-    if (!response.ok) return null;
-    const data = await response.json();
-    if (typeof data?.created !== 'number') return null;
-    return { created: data.created, already: data.already ?? 0 };
-  } catch (err) {
-    console.error('[MarkSyncr] Vault bulk create failed:', err?.message);
-    return null;
   }
+  return { failed: reason };
 }
 
 export async function createVaultItem(row) {

@@ -99,6 +99,9 @@ async function storeUserData(user) {
   });
 }
 
+/** Long enough for the slowest honest answer: a batch of 200 items. */
+const REQUEST_TIMEOUT_MS = 90_000;
+
 /**
  * Make an authenticated API request
  * Uses Bearer token in Authorization header
@@ -116,10 +119,15 @@ export async function apiRequest(endpoint, options = {}) {
     headers['Authorization'] = `Bearer ${token}`;
   }
 
-  const response = await fetch(`${APP_URL}${endpoint}`, {
-    ...options,
-    headers,
-  });
+  // A request with no end keeps whatever waits for it waiting for good: an
+  // import stuck that way could only be cleared by reloading the extension.
+  const send = () =>
+    fetch(`${APP_URL}${endpoint}`, {
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      ...options,
+      headers,
+    });
+  const response = await send();
 
   // Handle 401 - access token expired, try to refresh
   if (response.status === 401) {
@@ -128,10 +136,7 @@ export async function apiRequest(endpoint, options = {}) {
       // Retry the request with new token
       const newToken = await getAccessToken();
       headers['Authorization'] = `Bearer ${newToken}`;
-      return fetch(`${APP_URL}${endpoint}`, {
-        ...options,
-        headers,
-      });
+      return send();
     }
     // tryRefreshToken only returns false after clearing data when truly expired (401 from server)
     // or when no extension_token exists at all — no extra clearing needed here

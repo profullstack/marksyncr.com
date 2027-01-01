@@ -32,6 +32,7 @@ import { fileURLToPath } from 'node:url';
 
 import { launchBrowser, Page, until, sleep } from './cdp.mjs';
 import { startServer } from './server.mjs';
+import { bitwardenAccount } from '../../../packages/vault/__tests__/bitwarden-account-fixture.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const EXTENSION_DIR = join(HERE, '..', 'dist', 'chrome');
@@ -1658,6 +1659,128 @@ try {
       what: 'the refusal',
     });
     check('is not filled from the page', (await page.eval('document.querySelector("#pass").value')) === '');
+    await page.close();
+  });
+
+  await scenario('One click brings a whole Bitwarden account over', async () => {
+    const bitwarden = bitwardenAccount({
+      email: 'mia@example.com',
+      password: 'bitwarden master pw',
+      twoFactorCode: '246810',
+      folders: ['Home'],
+      items: [
+        {
+          type: 1, name: 'Bw shop', folder: 'Home',
+          login: {
+            username: 'mia@example.com', password: 'from-bitwarden',
+            uris: [{ uri: 'https://bwshop.example.test', match: null }],
+          },
+        },
+        {
+          type: 3, name: 'Bw visa',
+          card: { cardholderName: 'Mia Example', brand: 'Visa', number: '4012888888881881', expMonth: '4', expYear: '2033', code: '321' },
+        },
+        {
+          type: 4, name: 'Bw me',
+          identity: { firstName: 'Mia', lastName: 'Example', email: 'mia@example.com', country: 'US', state: 'CA' },
+        },
+        // Enough to go up in several batches.
+        ...Array.from({ length: 450 }, (_, i) => ({
+          type: 1, name: `Bulk ${i}`, login: { username: `u${i}`, password: `p${i}`, uris: [] },
+        })),
+      ],
+    });
+    server.state.bitwarden = bitwarden.answer;
+    const before = (await vaultItems()).length;
+    await tell({ type: 'VAULT_LOCK' });
+
+    const page = await Page.open(cdp, `chrome-extension://${EXTENSION_ID}/options/index.html#import-bitwarden`);
+    await until(() => page.hasText('Your MarkSyncr vault is locked'), { what: 'the lock notice' });
+    await page.fill('input[aria-label="MarkSyncr vault password"]', MASTER);
+    await page.clickText('button', 'Unlock');
+    await until(async () => !(await page.hasText('Your MarkSyncr vault is locked')), { what: 'the unlock' });
+    check('the vault unlocks on the import page itself', true);
+    await shot(page, 'bitwarden-account');
+
+    await page.fill('form input[type="email"]', 'Mia@Example.com');
+    await page.fill('input[aria-label="Bitwarden master password"]', 'wrong');
+    await page.clickText('button', 'Import from Bitwarden');
+    await until(() => page.hasText('did not accept that email and master password'), { what: 'the refusal' });
+    await page.eval(`document.querySelector('input[aria-label="Bitwarden master password"]').select()`);
+    await page.type('bitwarden master pw');
+    await page.clickText('button', 'Import from Bitwarden');
+    await until(() => page.hasText('The 6-digit code'), { what: 'the two-step question' });
+    server.state.refuseBatches = 1;
+    await page.fill('input[aria-label="Verification code"]', '246 810');
+    await page.clickText('button', 'Continue');
+    await until(() => page.hasText('Imported 453'), { what: 'the import', timeout: 30000 });
+    await shot(page, 'bitwarden-account-done');
+    const items = await vaultItems();
+    check('everything is in the vault, through a server hiccup', items.length === before + 453, String(items.length - before));
+    check('says what came over, by kind', await page.hasText('Bitwarden held 451 logins, 1 card, 1 identity.'));
+    check('the login keeps its folder', items.find((item) => item.name === 'Bw shop')?.folder === 'Home');
+    check(
+      'the master password went nowhere, to either server',
+      !bitwarden.seen.join('\n').includes('bitwarden master pw') &&
+        !server.state.requests.some((request) => request.raw.includes('from-bitwarden'))
+    );
+    check('nothing is asked of Bitwarden but to read', bitwarden.paths.every((path) => /prelogin|token|sync/.test(path)));
+
+    // And again: nothing twice.
+    await page.clickText('button', 'Import again');
+    await until(() => page.hasText('Import everything from Bitwarden'), { what: 'the sign-in again' });
+    await page.fill('form input[type="email"]', 'mia@example.com');
+    await page.fill('input[aria-label="Bitwarden master password"]', 'bitwarden master pw');
+    await page.clickText('button', 'Import from Bitwarden');
+    await until(() => page.hasText('The 6-digit code'), { what: 'the code again' });
+    await page.fill('input[aria-label="Verification code"]', '246810');
+    await page.clickText('button', 'Continue');
+    await until(() => page.hasText('Imported 0, 453 already in the vault'), { what: 'the second import' });
+    check('a second import adds nothing', (await vaultItems()).length === before + 453);
+    await page.close();
+    server.state.bitwarden = null;
+  });
+
+  await scenario('Registering with an identity from the vault', async () => {
+    const pickNamed = async (page, name) => {
+      const menu = await until(
+        async () => (await page.ui()).menu?.items.some((item) => item.text.includes(name)) && (await page.ui()).menu,
+        { what: `"${name}" in the menu` }
+      );
+      await page.clickNode(menu.items.find((item) => item.text.includes(name)).nodeId);
+    };
+    const value = (page, id) => page.eval(`document.querySelector("#${id}").value`);
+
+    const page = await Page.open(cdp, 'https://signup.example.test/register');
+    // From the email box, which used to be taken for a sign-in's.
+    await page.click('#user');
+    await pickNamed(page, 'Bw me');
+    await until(async () => (await value(page, 'sa')) === 'California', { what: 'the state, loaded late' });
+    check('name and email are filled', (await value(page, 'fn')) === 'Mia' && (await value(page, 'user')) === 'mia@example.com');
+    check('"US" picks "United States"', (await value(page, 'co')) === 'United States');
+    check('"CA" picks "California" once the list arrives', (await value(page, 'sa')) === 'California');
+
+    await page.click('#pass');
+    await pickNamed(page, 'Use a strong password');
+    const made = await until(() => value(page, 'pass'), { what: 'the password' });
+    check('a strong password goes in both boxes, unmarked as they are', made.length === 20 && (await value(page, 'pass2')) === made);
+    await shot(page, 'registration');
+    const landed = page.loaded();
+    await page.click('#go');
+    await landed;
+    const bar = await until(async () => (await page.ui()).bar, { what: 'the save question' });
+    check('and the new account is offered for saving', bar.text.includes('mia@example.com'), bar.text);
+
+    await page.goto('https://tiny.example.test/join');
+    await page.click('#user');
+    await pickNamed(page, 'Bw me');
+    await until(async () => (await value(page, 'user')) === 'mia@example.com', { what: 'the email' });
+    check('a two-box sign-up gets the email', true);
+
+    await page.goto('https://plain.example.test/login');
+    await page.click('#user');
+    await sleep(700);
+    check('a sign-in form with nothing saved is left alone', !(await page.ui()).menu);
     await page.close();
   });
 
