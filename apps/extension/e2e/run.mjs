@@ -1558,6 +1558,7 @@ try {
     await importFile(exported);
     const second = await importFile({
       ...exported,
+      notes: 'recovery code 1234',
       login: {
         ...exported.login,
         fido2Credentials: [
@@ -1580,7 +1581,11 @@ try {
       },
     });
     check('the import says the passkey will work', second.note);
-    check('and adds it to the login already there', second.text.includes('added passkeys or folders to 1'), second.text);
+    check('and adds it to the login already there', second.text.includes('added missing notes, passkeys or other details to 1'), second.text);
+    check(
+      'with its notes',
+      (await vaultItems()).find((item) => item.name === 'Moved')?.notes === 'recovery code 1234'
+    );
     check('without a second copy', (await vaultItems()).filter((item) => item.name === 'Moved').length === 1);
 
     await page.goto('https://moved.test/passkey');
@@ -1598,6 +1603,28 @@ try {
     check(
       'the passkey from Bitwarden signs in',
       signedBy(pair.publicKey, await outcome(page), b64u('login-9'), 'moved.test', 'https://moved.test')
+    );
+
+    // The worker stopped while the window is up: the browser's own question
+    // must not open, and the window must still be able to answer.
+    await page.goto('https://moved.test/passkey');
+    await tell({ type: 'VAULT_LOCK' });
+    await page.eval(`signIn('${b64u('login-10')}', 'moved.test')`);
+    ask = await askWindow();
+    await until(() => ask.hasText('Unlock your vault'), { what: 'the unlock form' });
+    check('the worker was stopped under the window', await stopWorker());
+    await sleep(1000);
+    const early = await page.eval('window.outcome');
+    check('the page is still waiting', early === null, JSON.stringify(early));
+    await ask.fill('#vault-password', MASTER);
+    await ask.press('Enter');
+    await until(() => ask.hasText('mo@example.com'), { what: 'the passkey' });
+    await ask.clickText('button', 'Sign in').catch((err) => {
+      if (!/closed|detached/i.test(err.message)) throw err;
+    });
+    check(
+      'the same window signs in',
+      signedBy(pair.publicKey, await outcome(page), b64u('login-10'), 'moved.test', 'https://moved.test')
     );
     await page.close();
   });

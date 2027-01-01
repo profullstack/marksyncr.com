@@ -17,6 +17,14 @@
   /** Keeps the background awake while a person is deciding. */
   const HEARTBEAT_MS = 20_000;
   const KINDS = new Set(['create', 'get', 'offer']);
+  /** How often one question may outlive the background worker that asked it. */
+  const MAX_RESUMES = 5;
+  const DENIED = {
+    error: {
+      name: 'NotAllowedError',
+      message: 'The operation either timed out or was not allowed.',
+    },
+  };
   const ports = new Map();
 
   function reply(id, answer) {
@@ -51,25 +59,44 @@
       return;
     }
     if (!KINDS.has(kind)) return;
+    open(id, kind, payload);
+  });
+
+  /**
+   * @param {{ window: string, times: number }} [resume] the window of ours that
+   *   is already asking about this request, when the worker behind it stopped
+   */
+  function open(id, kind, payload, resume) {
+    let asking = resume?.window;
     try {
       const port = ext.runtime.connect({ name: 'marksyncr-passkey' });
       const beat = setInterval(() => port.postMessage({ kind: 'beat' }), HEARTBEAT_MS);
       ports.set(id, { port, beat });
       port.onMessage.addListener((answer) => {
+        if (answer?.asking) {
+          asking = answer.asking;
+          return;
+        }
         end(id);
         reply(id, answer);
       });
       port.onDisconnect.addListener(() => {
-        // The background stopped without answering: let the browser take over.
         if (!ports.has(id)) return;
         clearInterval(beat);
         ports.delete(id);
-        reply(id, { fallback: true });
+        // The background stopped without answering. Before it asked anything,
+        // the browser takes over. Once our window is up it must not: that
+        // would put the browser's own question next to ours, and leave ours
+        // with nothing behind it. The request is handed to the next worker.
+        const times = (resume?.times || 0) + 1;
+        if (!asking) reply(id, { fallback: true });
+        else if (times > MAX_RESUMES) reply(id, DENIED);
+        else open(id, kind, payload, { window: asking, times });
       });
-      port.postMessage({ kind, payload });
+      port.postMessage({ kind, payload, resume: resume?.window });
     } catch {
       // The extension was updated or removed under this page.
-      reply(id, { fallback: true });
+      reply(id, asking ? DENIED : { fallback: true });
     }
-  });
+  }
 })();

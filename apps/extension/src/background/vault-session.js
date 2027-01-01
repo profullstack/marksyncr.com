@@ -630,6 +630,26 @@ export async function getUnlockedItems() {
   return answer();
 }
 
+/** Recent enough to say that something is *not* in the vault. */
+const FRESH_MS = 5 * 1000;
+/** How long that is waited for, when the server is slow or out of reach. */
+const FRESH_WAIT_MS = 4 * 1000;
+
+/** {@link getUnlockedItems}, brought up to date first unless that takes too long. */
+export async function getFreshItems() {
+  const res = await getUnlockedItems();
+  if (!res.success || !held || Date.now() - held.syncedAt < FRESH_MS) return res;
+  const key = await getSessionKey();
+  if (!key) return { success: false, locked: true, error: 'Vault is locked' };
+  let timer;
+  const late = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(res), FRESH_WAIT_MS);
+  });
+  const synced = await Promise.race([syncItems(key), late]);
+  clearTimeout(timer);
+  return synced.success || synced.locked ? synced : res;
+}
+
 /** Put an item this browser just wrote into what is held. */
 function holdItem(item) {
   writes += 1;
@@ -877,9 +897,10 @@ function sameness(item) {
  * What an imported item has that the stored copy of it lacks, added to the
  * stored one; or null when there is nothing to add.
  *
- * Only passkeys, a folder and "ask again" are ever added. They are what
- * earlier versions left behind on import, and adding them loses nothing.
- * Everything else stays as it is here, because it may have been changed since.
+ * Only what is empty here is filled in: notes, custom fields, an authenticator
+ * key, password history, passkeys, a folder, "ask again". An earlier import, or
+ * a CSV, may have left any of them behind, and adding them loses nothing. What
+ * has a value here keeps it, because it may have been changed since.
  */
 export function mergeImported(stored, incoming) {
   const merged = { ...stored };
@@ -888,18 +909,38 @@ export function mergeImported(stored, incoming) {
     merged.folder = incoming.folder;
     changed = true;
   }
+  if (incoming.notes?.trim() && !stored.notes?.trim()) {
+    merged.notes = incoming.notes;
+    changed = true;
+  }
+  const fields = stored.fields || [];
+  const named = new Set(fields.map((field) => field.name));
+  // By name, so a field whose value was changed here does not come back twice.
+  const extraFields = (incoming.fields || []).filter((field) => !named.has(field.name));
+  if (extraFields.length > 0) {
+    merged.fields = [...fields, ...extraFields];
+    changed = true;
+  }
+  if (incoming.history?.length && !stored.history?.length) {
+    merged.history = incoming.history;
+    changed = true;
+  }
   if (incoming.reprompt === 1 && stored.reprompt !== 1) {
     merged.reprompt = 1;
     changed = true;
   }
   if (stored.type === 'login' && incoming.type === 'login') {
+    if (incoming.login?.totp && !stored.login?.totp) {
+      merged.login = { ...merged.login, totp: incoming.login.totp };
+      changed = true;
+    }
     const have = stored.login?.fido2Credentials || [];
     const ids = new Set(have.map((passkey) => passkey.credentialId));
     const extra = (incoming.login?.fido2Credentials || []).filter(
       (passkey) => !ids.has(passkey.credentialId)
     );
     if (extra.length > 0) {
-      merged.login = { ...stored.login, fido2Credentials: [...have, ...extra] };
+      merged.login = { ...merged.login, fido2Credentials: [...have, ...extra] };
       changed = true;
     }
   }
@@ -911,7 +952,7 @@ export function mergeImported(stored, incoming) {
  *
  * An item the vault already has, by id or by being the same login, is not
  * stored twice. If the file knows something about it that the vault does not
- * (its passkey, its folder), that is added; see {@link mergeImported}.
+ * (its notes, its passkey), that is added; see {@link mergeImported}.
  *
  * Returns as soon as the work is scheduled rather than when it finishes: the
  * caller is a popup or an options tab, and neither is guaranteed to still be
